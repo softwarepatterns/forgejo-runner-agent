@@ -24,6 +24,9 @@ ctrlc = { version = "3", features = ["termination"] }
 toml = "0.8"
 sha2 = "0.10"
 thiserror = "2"
+# No-echo password prompt for the `bind` token when --token/--token-file are
+# omitted and stdin is a TTY.
+rpassword = "7"
 # OS credential store for the `keychain` backend. keyring 3.x has no default
 # features: each OS needs its native store feature enabled on that OS only,
 # because each feature enables a per-OS optional dependency.

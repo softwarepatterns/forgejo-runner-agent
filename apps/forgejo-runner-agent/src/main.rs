@@ -37,8 +37,13 @@
 //! - `--config` MUST be required for `bind`, `clear`, `status`,
 //!   `reveal-token`, and `one-job`; when missing, the command MUST exit 2 with
 //!   a message that `--config` is required.
-//! - `bind` MUST take `--server`, `--uuid`, and `--token` as flags, with
-//!   optional `--store file|keychain` defaulting to `file`.
+//! - `bind` MUST take `--server` and `--store file|keychain` (default `file`),
+//!   and accept the registration uuid and token through `--uuid` and `--token`
+//!   flags, an optional `--token-file` path, or — when a required value is
+//!   omitted and stdin is a TTY — prompts (`Uuid: ` echoed, `Token: ` with echo
+//!   disabled). Supplying both `--token` and `--token-file` MUST exit 2. A
+//!   required value omitted while stdin is not a TTY MUST exit 2. The uuid and
+//!   token MUST never be read from process environment variables.
 //! - `clear`, `status`, `reveal-token`, and `one-job` MUST take the server from
 //!   the config file's `server` field.
 //! - The token MUST never be printed except by `reveal-token` (token bytes plus
@@ -66,6 +71,8 @@
 //! ```text
 //! cargo run -p forgejo-runner-agent -- -c config.toml bind \
 //!   --server https://forgejo.example.com --uuid <UUID> --token <TOKEN>
+//! cargo run -p forgejo-runner-agent -- -c config.toml bind \
+//!   --server https://forgejo.example.com --uuid <UUID> --token-file token.txt
 //! cargo run -p forgejo-runner-agent -- -c config.toml status
 //! cargo run -p forgejo-runner-agent -- -c config.toml reveal-token
 //! cargo run -p forgejo-runner-agent -- -c config.toml clear
@@ -83,6 +90,7 @@ mod shell;
 mod step_state;
 mod store;
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -132,13 +140,20 @@ enum Commands {
         #[arg(long = "server", value_name = "URL")]
         server: String,
 
-        /// Runner registration uuid.
+        /// Runner registration uuid. Prompted (`Uuid: `, echoed) when omitted
+        /// and stdin is a TTY; required when stdin is not a TTY.
         #[arg(long = "uuid", value_name = "UUID")]
-        uuid: String,
+        uuid: Option<String>,
 
-        /// Runner registration token.
+        /// Runner registration token. Prompted (`Token: `, echo disabled) when
+        /// omitted and stdin is a TTY; required when stdin is not a TTY.
         #[arg(long = "token", value_name = "TOKEN")]
-        token: String,
+        token: Option<String>,
+
+        /// Read the runner registration token from this file (a trailing
+        /// newline is trimmed). Conflicts with `--token`.
+        #[arg(long = "token-file", value_name = "PATH")]
+        token_file: Option<PathBuf>,
 
         /// Credential store kind: file or keychain.
         #[arg(long = "store", value_name = "KIND", default_value = "file")]
@@ -198,8 +213,16 @@ fn dispatch(cli: Cli) -> i32 {
             server,
             uuid,
             token,
+            token_file,
             store,
-        } => run_bind(cli.config.as_deref(), &server, &uuid, &token, &store),
+        } => run_bind(
+            cli.config.as_deref(),
+            &server,
+            uuid,
+            token,
+            token_file,
+            &store,
+        ),
         Commands::Clear => run_clear(cli.config.as_deref()),
         Commands::Status => run_status(cli.config.as_deref()),
         Commands::RevealToken => run_reveal_token(cli.config.as_deref()),
@@ -443,14 +466,100 @@ fn run_continuous(config_path: Option<&Path>) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Resolve the bind registration credential from flags, an optional token
+/// file, and — when a required value is missing and stdin is a TTY — prompts.
+///
+/// Rules (LOCKED):
+/// - `--token` and `--token-file` are mutually exclusive; supplying both is a
+///   usage error (exit 2).
+/// - `--uuid`, when omitted and stdin is a TTY, is prompted (`Uuid: `, echoed);
+///   omitted with no TTY is a usage error.
+/// - The token comes from `--token`, else `--token-file` (trailing newline
+///   trimmed), else a no-echo `Token: ` prompt when stdin is a TTY, else a
+///   usage error.
+///
+/// The credential is never read from process environment variables.
+fn resolve_bind_credential(
+    uuid: Option<String>,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+    is_tty: bool,
+) -> Result<(String, String), CmdError> {
+    if token.is_some() && token_file.is_some() {
+        return Err(CmdError::usage(
+            "--token and --token-file are mutually exclusive; supply exactly one",
+        ));
+    }
+
+    let uuid = match uuid {
+        Some(uuid) => uuid,
+        None if is_tty => prompt_uuid()?,
+        None => {
+            return Err(CmdError::usage(
+                "uuid is required: pass --uuid (stdin is not a TTY, so no prompt)",
+            ))
+        }
+    };
+
+    let token = match token {
+        Some(token) => token,
+        None => match token_file {
+            Some(path) => read_token_file(&path)?,
+            None if is_tty => prompt_token()?,
+            None => {
+                return Err(CmdError::usage(
+                    "token is required: pass --token or --token-file (stdin is not a TTY, so no prompt)",
+                ))
+            }
+        },
+    };
+
+    Ok((uuid, token))
+}
+
+/// Prompt `Uuid: ` on stderr and read one line from stdin (echoed), trimming
+/// surrounding whitespace. Only called when stdin is a TTY.
+fn prompt_uuid() -> Result<String, CmdError> {
+    eprint!("Uuid: ");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|err| CmdError::failure(format!("failed to read uuid: {err}")))?;
+    Ok(line.trim().to_string())
+}
+
+/// Prompt `Token: ` on stderr and read one line from the TTY with echo
+/// disabled, trimming surrounding whitespace. Only called when stdin is a TTY.
+fn prompt_token() -> Result<String, CmdError> {
+    eprint!("Token: ");
+    rpassword::read_password()
+        .map(|token| token.trim().to_string())
+        .map_err(|err| CmdError::failure(format!("failed to read token: {err}")))
+}
+
+/// Read a registration token from `path`, trimming a trailing newline (and a
+/// trailing `\r` for CRLF files). The remainder is used verbatim.
+fn read_token_file(path: &Path) -> Result<String, CmdError> {
+    let contents = std::fs::read_to_string(path).map_err(|err| {
+        CmdError::failure(format!("cannot read --token-file {}: {err}", path.display()))
+    })?;
+    Ok(contents.trim_end_matches(['\r', '\n']).to_string())
+}
+
 fn run_bind(
     config_path: Option<&Path>,
     server: &str,
-    uuid: &str,
-    token: &str,
+    uuid: Option<String>,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
     store: &str,
 ) -> Result<(), CmdError> {
     let config = load_config(config_path)?;
+
+    // Resolve uuid/token (flag, token file, or TTY prompt) before touching the
+    // store, so a failed intake leaves any prior credential intact.
+    let is_tty = std::io::stdin().is_terminal();
+    let (uuid, token) = resolve_bind_credential(uuid, token, token_file, is_tty)?;
 
     let kind: StoreKind = store.parse().map_err(|err: crate::store::InvalidStoreKind| {
         CmdError::usage(format!("invalid --store value: {err}"))
@@ -460,10 +569,7 @@ fn run_bind(
         StoreKind::Keychain => Box::new(KeychainStore::new()),
     };
 
-    let credential = RegistrationCredential {
-        uuid: uuid.to_string(),
-        token: token.to_string(),
-    };
+    let credential = RegistrationCredential { uuid, token };
     store
         .save(server, &credential)
         .map_err(store_error)
@@ -518,6 +624,20 @@ fn run_reveal_token(config_path: Option<&Path>) -> Result<(), CmdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Write `contents` to a unique temp file and return its path.
+    fn temp_file(contents: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "forgejo-runner-agent-bind-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write temp file");
+        path
+    }
 
     #[test]
     fn wait_timeout_plain_number_is_seconds() {
@@ -589,5 +709,90 @@ mod tests {
     #[test]
     fn wait_timeout_rejects_overflow() {
         assert!(parse_duration_timeout("18446744073709551616s").is_err());
+    }
+
+    #[test]
+    fn token_file_trims_trailing_newline() {
+        let path = temp_file("secret-token\n");
+        assert_eq!(read_token_file(&path).expect("read"), "secret-token");
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn token_file_trims_crlf_and_preserves_inner_content() {
+        let path = temp_file("secret-token\r\n");
+        assert_eq!(read_token_file(&path).expect("read"), "secret-token");
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn token_file_without_trailing_newline_is_unchanged() {
+        let path = temp_file("secret-token");
+        assert_eq!(read_token_file(&path).expect("read"), "secret-token");
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn token_file_missing_is_an_error() {
+        let path = std::env::temp_dir().join(format!(
+            "forgejo-runner-agent-bind-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(read_token_file(&path).is_err());
+    }
+
+    #[test]
+    fn bind_conflict_between_token_and_token_file_is_usage_error() {
+        let err = resolve_bind_credential(
+            Some("uuid".into()),
+            Some("token".into()),
+            Some(PathBuf::from("token.txt")),
+            false,
+        )
+        .expect_err("conflict");
+        assert_eq!(err.exit_code, 2);
+    }
+
+    #[test]
+    fn bind_resolves_all_flags_without_tty() {
+        let (uuid, token) = resolve_bind_credential(
+            Some("my-uuid".into()),
+            Some("my-token".into()),
+            None,
+            false,
+        )
+        .expect("resolve");
+        assert_eq!(uuid, "my-uuid");
+        assert_eq!(token, "my-token");
+    }
+
+    #[test]
+    fn bind_resolves_token_from_file_without_tty() {
+        let path = temp_file("file-token\n");
+        let (uuid, token) = resolve_bind_credential(
+            Some("my-uuid".into()),
+            None,
+            Some(path.clone()),
+            false,
+        )
+        .expect("resolve");
+        assert_eq!(uuid, "my-uuid");
+        assert_eq!(token, "file-token");
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn bind_missing_uuid_without_tty_is_usage_error() {
+        let err = resolve_bind_credential(None, Some("token".into()), None, false)
+            .expect_err("missing uuid");
+        assert_eq!(err.exit_code, 2);
+    }
+
+    #[test]
+    fn bind_missing_token_without_tty_is_usage_error() {
+        let err = resolve_bind_credential(Some("uuid".into()), None, None, false)
+            .expect_err("missing token");
+        assert_eq!(err.exit_code, 2);
     }
 }

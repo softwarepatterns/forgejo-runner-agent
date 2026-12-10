@@ -64,8 +64,12 @@ labels = ["windows", "amd64"]           # required (non-empty) for one-job
 - `--config` MUST be required for `bind`, `clear`, `status`, and `reveal-token`;
   when missing, the command MUST exit 2 with a message that `--config` is
   required.
-- `bind` MUST take `--server`, `--uuid`, and `--token` as flags, with optional
-  `--store file|keychain` defaulting to `file`. `bind` does not rewrite the
+- `bind` MUST take `--server` and `--store file|keychain` (default `file`), and
+  accept the registration uuid and token through `--uuid` and `--token` flags,
+  an optional `--token-file` path, or — when a required value is omitted and
+  stdin is a TTY — prompts (`Uuid: ` echoed, `Token: ` with echo disabled).
+  Supplying both `--token` and `--token-file` MUST exit 2; a required value
+  omitted while stdin is not a TTY MUST exit 2. `bind` does not rewrite the
   config file; it persists the credential keyed by the `--server` flag.
 - `clear`, `status`, and `reveal-token` MUST take the server from the config
   file's `server` field.
@@ -102,6 +106,13 @@ cargo run -p forgejo-runner-agent -- -V
 # Bind a registration credential (server comes from the --server flag)
 cargo run -p forgejo-runner-agent -- -c config.toml bind \
   --server https://forgejo.example.com --uuid <UUID> --token <TOKEN>
+
+# Bind reading the token from a file (uuid still as a flag)
+cargo run -p forgejo-runner-agent -- -c config.toml bind \
+  --server https://forgejo.example.com --uuid <UUID> --token-file token.txt
+
+# Bind interactively: prompts for uuid (echoed) and token (no echo) on a TTY
+cargo run -p forgejo-runner-agent -- -c config.toml bind --server https://forgejo.example.com
 
 # Report server, store kind, and credential presence
 cargo run -p forgejo-runner-agent -- -c config.toml status
