@@ -25,19 +25,28 @@ subcommands: `one-job` (the default when no subcommand is given), `continuous`,
   `file` store (`<data_dir>/credentials/<sha256-of-server-url>.json`, mode 0600
   on Unix). The `keychain` store kind is recognized but not implemented;
   selecting it exits 2 rather than silently falling back to `file`.
-- `one-job` and `continuous` are stubs that write one line to stderr and exit 1
-  until job execution is implemented.
+- `one-job` loads the config and stored credential, declares the runner labels
+  and version, and fetches exactly one task (capacity one). With no task it
+  prints `forgejo-runner-agent: no task` to stderr and exits 2; with a task it
+  prints `forgejo-runner-agent: task id=<id>` to stderr and exits 0 without
+  running the job (execution is a later slice). `--wait` / `--wait-timeout` are
+  accepted but not honored yet.
+- `continuous` is a stub that writes one line to stderr and exits 1 until the
+  poll loop is implemented.
 
 Exit codes are 0 (success), 1 (generic failure / not implemented), and 2
-(usage, missing or invalid config, or `keychain` requested while unimplemented).
-Only `reveal-token` writes the token to stdout, and then nothing else.
+(usage, missing or invalid config, `keychain` requested while unimplemented, no
+task available in `one-job`, or not authenticated). Only `reveal-token` writes
+the token to stdout, and then nothing else.
 
 The configuration file is TOML:
 
 ```toml
-server = "https://forgejo.example.com"  # required for clear/status/reveal-token
+server = "https://forgejo.example.com"  # required for clear/status/reveal-token/one-job
 data_dir = "/path/to/data"              # directory for the file store
 # store = "file"                        # optional; "file" (default) or "keychain"
+labels = ["windows", "amd64"]           # required (non-empty) for one-job
+# version = "0.1.0"                     # optional; agent version sent in Declare
 ```
 
 ## Requirements
@@ -58,8 +67,17 @@ data_dir = "/path/to/data"              # directory for the file store
 - The token MUST never be printed except by `reveal-token`, which writes the
   token bytes plus a newline and nothing else on stdout.
 - The token MUST never be read from environment variables.
-- `one-job` and `continuous` MUST print `forgejo-runner-agent: not implemented:
-  <subcommand>` to stderr and exit 1.
+- `one-job` MUST require `--config`, a configured `server`, a non-empty `labels`
+  list, and a stored registration credential; a missing credential MUST exit 2
+  as not authenticated, and a missing or empty `labels` list MUST exit 2 as a
+  usage error.
+- `one-job` MUST declare the runner version and labels, then fetch one task.
+  With no task it MUST print `forgejo-runner-agent: no task` to stderr and exit
+  2; with a task it MUST print `forgejo-runner-agent: task id=<id>` to stderr
+  and exit 0 without running the job. `--wait` / `--wait-timeout` MUST be
+  accepted but not honored in this slice.
+- `continuous` MUST print `forgejo-runner-agent: not implemented: continuous`
+  to stderr and exit 1.
 
 ## Examples
 
@@ -83,10 +101,10 @@ cargo run -p forgejo-runner-agent -- -c config.toml reveal-token
 # Clear the stored credential for the configured server
 cargo run -p forgejo-runner-agent -- -c config.toml clear
 
-# Run one job (default mode; exits 1 until implemented)
+# Run one job (default mode): declare + fetch one task, exit 0/2
 cargo run -p forgejo-runner-agent --
 
-# Run one job, waiting for a task (exits 1 until implemented)
+# Run one job, waiting for a task (--wait accepted, not honored yet)
 cargo run -p forgejo-runner-agent -- one-job --wait --wait-timeout 30m
 
 # Poll until shutdown (exits 1 until implemented)
