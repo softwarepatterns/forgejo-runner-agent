@@ -410,6 +410,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "keyring",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

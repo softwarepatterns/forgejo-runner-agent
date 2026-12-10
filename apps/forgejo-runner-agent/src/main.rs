@@ -20,13 +20,14 @@
 //! results. `--wait` polls every two seconds until a task is assigned, a
 //! `--wait-timeout` fires, or a shutdown signal arrives. `continuous` declares
 //! once, then polls and runs jobs (capacity one) in a loop until a shutdown
-//! signal arrives.
+//! signal arrives; a signal arriving mid-job stops the current step, reports
+//! `Cancelled`, and exits 0.
 //!
 //! Exit codes are 0 (success, or a clean shutdown in `continuous`), 1 (generic
-//! failure), and 2 (usage, missing or invalid config, `keychain` requested but
-//! the OS credential store failed, not authenticated, or no task available in
-//! `one-job`). Only `reveal-token` writes the token to stdout, and then nothing
-//! else.
+//! failure, or a one-job cancelled by SIGINT/SIGTERM), and 2 (usage, missing or
+//! invalid config, `keychain` requested but the OS credential store failed, not
+//! authenticated, or no task available in `one-job`). Only `reveal-token`
+//! writes the token to stdout, and then nothing else.
 //!
 //! # Requirements
 //!
@@ -49,14 +50,16 @@
 //!   With no task (and `--wait` not set) it MUST print
 //!   `forgejo-runner-agent: no task` to stderr and exit 2; with a task it MUST
 //!   print `forgejo-runner-agent: task id=<id>` to stderr and run the job's
-//!   `run:` steps, exiting 0 on success and 1 on a failed job. With `--wait`
-//!   set it MUST poll every two seconds until a task is assigned, a
-//!   `--wait-timeout` fires (exit 2, `no task`), or a shutdown signal arrives.
+//!   `run:` steps, exiting 0 on success and 1 on a failed job. A SIGINT/SIGTERM
+//!   received while the job runs MUST stop the current step, report `Cancelled`,
+//!   and exit 1 with `cancelled` on stderr. With `--wait` set it MUST poll every
+//!   two seconds until a task is assigned, a `--wait-timeout` fires (exit 2, `no
+//!   task`), or a shutdown signal arrives.
 //! - `continuous` MUST declare once, then poll and run jobs (capacity one) in a
 //!   loop until a shutdown signal arrives, exiting 0 on a clean shutdown. A job
 //!   failure MUST be logged to stderr and the loop MUST continue. A shutdown
-//!   signal is honored between jobs: one arriving mid-job waits for the job to
-//!   finish and report before the loop exits.
+//!   signal arriving mid-job MUST stop the current step, report `Cancelled`, and
+//!   exit 0; one arriving between jobs exits 0 without claiming more work.
 //!
 //! # Examples
 //!
@@ -87,6 +90,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::credential::RegistrationCredential;
+use crate::job::JobError;
 use crate::store::{FileStore, KeychainStore, RegistrationStore, StoreError, StoreKind};
 
 #[derive(Debug, Parser)]
@@ -246,7 +250,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// its `termination` feature) runs the handler on Ctrl-C/SIGINT everywhere, and
 /// additionally on SIGTERM/SIGHUP on Unix and CTRL_CLOSE_EVENT on Windows. The
 /// ignored error covers the case where a handler is already installed (only one
-/// is installed per process: either `one-job --wait` or `continuous`).
+/// invocation runs per process: either `one-job` or `continuous`).
 fn install_shutdown_handler() {
     let _ = ctrlc::set_handler(|| SHUTDOWN.store(true, Ordering::SeqCst));
 }
@@ -296,12 +300,15 @@ fn run_one_job(
         .declare(config.version(), labels)
         .map_err(|err| CmdError::failure(err.to_string()))?;
 
+    // Install the shutdown handler before fetching or running a job so a
+    // SIGINT/SIGTERM is honored both in the wait poll and mid-job.
+    install_shutdown_handler();
+
     let mut task = client
         .fetch_task(0, 1)
         .map_err(|err| CmdError::failure(err.to_string()))?;
 
     if task.is_none() && wait {
-        install_shutdown_handler();
         let started = std::time::Instant::now();
         while task.is_none() && !SHUTDOWN.load(Ordering::SeqCst) {
             if timeout.is_some_and(|t| started.elapsed() >= t) {
@@ -323,7 +330,7 @@ fn run_one_job(
         None => Err(CmdError::usage("no task")),
         Some(task) => {
             eprintln!("forgejo-runner-agent: task id={}", task.id);
-            job::run_job(&task, config.data_dir(), &client)
+            job::run_job(&task, config.data_dir(), &client, &SHUTDOWN)
                 .map_err(|err| CmdError::failure(err.to_string()))
         }
     }
@@ -377,10 +384,10 @@ fn parse_duration_timeout(value: &str) -> Result<Duration, String> {
 /// Run `continuous`: declare once, then poll and run jobs (capacity one) in a
 /// loop until a shutdown signal arrives.
 ///
-/// A shutdown signal is honored between jobs only: if one arrives while a job
-/// is running, the current job runs to completion and reports its result before
-/// the loop exits 0. A job failure is logged to stderr and the loop continues;
-/// a fetch error is logged and the loop retries after a poll interval.
+/// A shutdown signal arriving between jobs exits 0 without claiming more work;
+/// one arriving mid-job stops the current step, reports `Cancelled`, and then
+/// exits 0. A job failure is logged to stderr and the loop continues; a fetch
+/// error is logged and the loop retries after a poll interval.
 fn run_continuous(config_path: Option<&Path>) -> Result<(), CmdError> {
     let config = load_config(config_path)?;
     let server = config.server().map_err(|err| CmdError::usage(err.to_string()))?;
@@ -414,9 +421,12 @@ fn run_continuous(config_path: Option<&Path>) -> Result<(), CmdError> {
             Ok(Some(task)) => {
                 eprintln!("forgejo-runner-agent: task id={}", task.id);
                 // Capacity one: no fetch happens while a job runs. A job error
-                // is logged and the loop continues unless a shutdown signal was
-                // received during the job (checked at the top of the loop).
-                if let Err(err) = job::run_job(&task, config.data_dir(), &client) {
+                // is logged and the loop continues; a mid-job shutdown signal
+                // stops the step and reports Cancelled, then exits the loop 0.
+                if let Err(err) = job::run_job(&task, config.data_dir(), &client, &SHUTDOWN) {
+                    if matches!(err, JobError::Cancelled) {
+                        break;
+                    }
                     eprintln!("forgejo-runner-agent: job failed: {err}");
                 }
             }
@@ -428,7 +438,7 @@ fn run_continuous(config_path: Option<&Path>) -> Result<(), CmdError> {
         }
     }
 
-    // Clean shutdown received between jobs: exit 0.
+    // Clean shutdown received between jobs or mid-job: exit 0.
     Ok(())
 }
 

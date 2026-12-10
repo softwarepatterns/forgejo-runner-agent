@@ -20,8 +20,8 @@
 //! `@echo off`). Spawning sets the step working directory, applies the
 //! caller-provided environment map (workspace, token, state files, and any
 //! step env), closes stdin, pipes stdout/stderr, and gives the child its own
-//! process-tree boundary so a future cancel/stop can target the whole step
-//! tree: a process group on Unix, a Windows Job Object (with
+//! process-tree boundary so a cancel/stop can target the whole step tree: a
+//! process group on Unix, a Windows Job Object (with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows.
 //!
 //! # Requirements
@@ -241,8 +241,10 @@ impl StepProcess {
     /// Kill the step's whole process tree.
     ///
     /// On Windows the Job Object is terminated first (kills the root and every
-    /// descendant in one call); on other platforms only the root child is
-    /// killed. Exists for future cancel/stop wiring.
+    /// descendant in one call). On Unix the child is its own process-group
+    /// leader (`process_group(0)` in `spawn`), so the whole group is signaled;
+    /// a group already gone (already reaped) counts as success. A best-effort
+    /// fallback to the root child covers platforms without either mechanism.
     pub fn kill(&mut self) -> io::Result<()> {
         #[cfg(windows)]
         if let Some(job) = &self.job {
@@ -253,6 +255,24 @@ impl StepProcess {
             }
             return Ok(());
         }
+        #[cfg(unix)]
+        {
+            // The root pid equals the process-group id (`process_group(0)`);
+            // signaling the negative pid stops the root and every descendant.
+            // ESRCH means the group is already gone (already reaped): treat it
+            // as success. Any other failure falls back to killing the root.
+            let pgid = self.child.id() as libc::pid_t;
+            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            let _ = self.child.kill();
+            Err(err)
+        }
+        #[cfg(not(unix))]
         self.child.kill()
     }
 }

@@ -42,3 +42,7 @@ windows-sys = { version = "0.60", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service"] }
+
+# POSIX process-group kill for step-tree teardown on SIGINT/SIGTERM mid-job.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

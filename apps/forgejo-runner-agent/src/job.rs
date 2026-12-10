@@ -40,9 +40,11 @@
 //!   are available only to expressions (and secrets only for masking), never
 //!   dumped into the step env.
 //! - **Process teardown is best-effort.** Unix steps get their own process
-//!   group for a future cancel/stop; Windows steps are assigned a Job Object
-//!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so dropping the handle kills the
-//!   whole tree. Mid-job cancel/stop is not yet wired.
+//!   group (killed as a group on cancel); Windows steps are assigned a Job
+//!   Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so dropping the handle kills
+//!   the whole tree. While a step streams, a shared shutdown flag is polled
+//!   every 100 ms; when set, the step tree is killed and the job reports
+//!   `Cancelled` instead of `Failure`.
 //!
 //! # Requirements
 //!
@@ -68,12 +70,14 @@
 //!
 //! ```rust,no_run
 //! # use std::path::Path;
+//! # use std::sync::atomic::AtomicBool;
 //! # use crate::job::run_job;
 //! # use crate::protocol::{ProtocolClient, Task};
 //! # fn example(task: &Task, client: &ProtocolClient) {
 //! let data_dir = Path::new("/var/lib/forgejo-runner-agent");
+//! let shutdown = AtomicBool::new(false);
 //! // run_job sends UpdateLog/UpdateTask and returns Ok on success.
-//! let _ = run_job(task, data_dir, client);
+//! let _ = run_job(task, data_dir, client, &shutdown);
 //! # }
 //! ```
 
@@ -81,7 +85,9 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -163,26 +169,35 @@ pub enum JobError {
     Io(#[from] io::Error),
     #[error("failed to report job result to Forgejo")]
     ReportIncomplete,
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Run one job to completion and report its result.
 ///
 /// Returns `Ok(())` when every step succeeded (or continued on error) and the
 /// terminal result was reported. Returns `Err` on any step failure, an action
-/// step, a malformed workflow, or a reporting failure. The terminal
+/// step, a malformed workflow, or a reporting failure. When `shutdown` is set
+/// while a step runs, the step tree is stopped and the job reports `Cancelled`
+/// (best-effort) before returning `Err(JobError::Cancelled)`. The terminal
 /// `UpdateTask` is always attempted before returning.
-pub fn run_job(task: &Task, data_dir: &Path, client: &ProtocolClient) -> Result<(), JobError> {
+pub fn run_job(
+    task: &Task,
+    data_dir: &Path,
+    client: &ProtocolClient,
+    shutdown: &AtomicBool,
+) -> Result<(), JobError> {
     let token = job_token(task);
     let masker = Masker::new(&task.secrets, token.as_deref());
     let mut stream = LogStream::new(client, masker, task.id);
 
-    let job_result = execute_job(task, data_dir, token.as_deref(), &mut stream);
+    let job_result = execute_job(task, data_dir, token.as_deref(), shutdown, &mut stream);
     stream.finish();
 
-    let result = if job_result.is_ok() {
-        ResultKind::Success
-    } else {
-        ResultKind::Failure
+    let result = match &job_result {
+        Ok(()) => ResultKind::Success,
+        Err(JobError::Cancelled) => ResultKind::Cancelled,
+        Err(_) => ResultKind::Failure,
     };
     let reported = client.update_task(task.id, result);
     if let Err(err) = &reported {
@@ -202,6 +217,7 @@ fn execute_job(
     task: &Task,
     data_dir: &Path,
     token: Option<&str>,
+    shutdown: &AtomicBool,
     stream: &mut LogStream<'_>,
 ) -> Result<(), JobError> {
     let yaml = workflow_yaml(&task.workflow_payload)?;
@@ -294,7 +310,7 @@ fn execute_job(
         let script = shell::write_script(&workspace, number, shell, &run)?;
         let child = shell::spawn(shell, &script, &cwd, &env)?;
 
-        let status = stream_child(child, stream)?;
+        let status = stream_child(child, shutdown, stream)?;
         if status.success() {
             apply_step_state(
                 &env_file,
@@ -606,9 +622,26 @@ impl<'a> LogStream<'a> {
     }
 }
 
+/// How often the shutdown flag is checked while a step streams no output.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
+
+/// Whether a shutdown signal has been requested and the running step should
+/// abort. Factored out so the flag read is testable without real signals.
+fn should_abort(shutdown: &AtomicBool) -> bool {
+    shutdown.load(Ordering::SeqCst)
+}
+
 /// Read a child's merged stdout/stderr, mask and stream every line, and wait
 /// for the child to exit.
-fn stream_child(mut child: StepProcess, stream: &mut LogStream<'_>) -> Result<ExitStatus, JobError> {
+///
+/// Between lines (including when the step is quiet), `shutdown` is polled every
+/// `SHUTDOWN_POLL`. When set, the step's process tree is killed and this returns
+/// `Err(JobError::Cancelled)` so the caller reports `Cancelled` to Forgejo.
+fn stream_child(
+    mut child: StepProcess,
+    shutdown: &AtomicBool,
+    stream: &mut LogStream<'_>,
+) -> Result<ExitStatus, JobError> {
     let stdout = child
         .take_stdout()
         .ok_or_else(|| JobError::Io(io::Error::other("child stdout is not piped")))?;
@@ -621,9 +654,24 @@ fn stream_child(mut child: StepProcess, stream: &mut LogStream<'_>) -> Result<Ex
     let out_thread = std::thread::spawn(move || pump(stdout, tx_out));
     let err_thread = std::thread::spawn(move || pump(stderr, tx));
 
-    for line in rx {
-        let text = String::from_utf8_lossy(&line);
-        stream.emit(text.as_ref());
+    loop {
+        match rx.recv_timeout(SHUTDOWN_POLL) {
+            Ok(line) => {
+                let text = String::from_utf8_lossy(&line);
+                stream.emit(text.as_ref());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if should_abort(shutdown) {
+                    // Stop the step tree and reap the root; the caller reports
+                    // Cancelled. The pump threads are detached: the process is
+                    // about to exit, and the closed pipes end them anyway.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(JobError::Cancelled);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 
     let _ = out_thread.join();
@@ -834,5 +882,41 @@ mod tests {
         let sep = if cfg!(windows) { ";" } else { ":" };
         let path = env.get("PATH").expect("PATH set");
         assert!(path.starts_with(&format!("/first{sep}/second{sep}")));
+    }
+
+    #[test]
+    fn should_abort_reads_shutdown_flag() {
+        let flag = AtomicBool::new(false);
+        assert!(!should_abort(&flag));
+        flag.store(true, Ordering::SeqCst);
+        assert!(should_abort(&flag));
+    }
+
+    /// Spawn a long-running step, set the shutdown flag, and assert the stream
+    /// stops the step tree and returns `Cancelled` instead of waiting for the
+    /// step to finish.
+    #[cfg(unix)]
+    #[test]
+    fn stream_child_aborts_when_flag_set() {
+        let dir = temp_dir("abort");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shell_kind = crate::shell::Shell::from_alias(Some("sh")).expect("sh shell");
+        let script =
+            crate::shell::write_script(&dir, 1, shell_kind, "sleep 60").expect("write script");
+        let child =
+            crate::shell::spawn(shell_kind, &script, &dir, &HashMap::new()).expect("spawn");
+
+        // A client bound to an unreachable address is fine: the aborted step
+        // emits no lines, so no `UpdateLog` request is ever sent.
+        let client =
+            ProtocolClient::new("http://127.0.0.1:1", "uuid".to_string(), "token".to_string())
+                .expect("client");
+        let mut stream = LogStream::new(&client, Masker::new(&HashMap::new(), None), 1);
+
+        let shutdown = AtomicBool::new(true);
+        let result = stream_child(child, &shutdown, &mut stream);
+        assert!(matches!(result, Err(JobError::Cancelled)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
