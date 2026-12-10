@@ -19,9 +19,10 @@
 //! `$ErrorActionPreference = 'stop'` and `$LASTEXITCODE` exit, `cmd`'s
 //! `@echo off`). Spawning sets the step working directory, applies the
 //! caller-provided environment map (workspace, token, state files, and any
-//! step env), closes stdin, pipes stdout/stderr, and (on Unix) puts the child
-//! in its own process group so a future cancel/stop can target the whole step
-//! tree.
+//! step env), closes stdin, pipes stdout/stderr, and gives the child its own
+//! process-tree boundary so a future cancel/stop can target the whole step
+//! tree: a process group on Unix, a Windows Job Object (with
+//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows.
 //!
 //! # Requirements
 //!
@@ -31,8 +32,10 @@
 //!   map; the script MUST be written under the workspace `.agent-scripts/`.
 //! - Stdin MUST be closed (no interactive TTY); stdout and stderr MUST both be
 //!   piped so the caller merges them into one log stream.
-//! - On Unix the child MUST be placed in its own process group (best effort);
-//!   Windows Job Object teardown is deferred and documented as best-effort.
+//! - On Unix the child MUST be placed in its own process group (best effort).
+//! - On Windows the child MUST be assigned to a Job Object with
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (best effort): closing the job handle
+//!   kills the whole tree.
 //! - An unsupported `shell:` alias MUST fail the step, not silently fall back.
 //!
 //! # Examples
@@ -49,7 +52,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 
 /// The interpreter chosen to run a `run:` step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,19 +200,162 @@ pub fn write_script(
     Ok(path)
 }
 
-/// Spawn the interpreter for `script`, returning the running child.
+/// A spawned step interpreter plus its process-tree handle.
+///
+/// Wraps the raw `Child` so the caller streams `stdout`/`stderr`, waits, or
+/// kills the whole step tree through one type. On Windows it also holds the
+/// step's Job Object; on non-Windows platforms there is no extra handle.
+pub struct StepProcess {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<JobHandle>,
+}
+
+impl StepProcess {
+    /// Wrap a spawned child, assigning it to a Windows Job Object (best-effort).
+    fn from_child(child: Child) -> Self {
+        #[cfg(windows)]
+        let job = assign_job(&child);
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    /// Take the child's piped stdout for streaming.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Take the child's piped stderr for streaming.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Wait for the child to exit and reap it.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    /// Kill the step's whole process tree.
+    ///
+    /// On Windows the Job Object is terminated first (kills the root and every
+    /// descendant in one call); on other platforms only the root child is
+    /// killed. Exists for future cancel/stop wiring.
+    pub fn kill(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            unsafe {
+                if windows_sys::Win32::System::JobObjects::TerminateJobObject(job.handle, 1) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            return Ok(());
+        }
+        self.child.kill()
+    }
+}
+
+impl Drop for StepProcess {
+    fn drop(&mut self) {
+        // Safety net for early returns: the normal path already `wait`s before
+        // this drops. Kill the tree and reap the root so a leaked `StepProcess`
+        // never leaves an orphaned process (or a zombie on Unix).
+        let _ = self.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// An owned Windows Job Object handle, closed on drop. With
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` set (see `assign_job`), closing the
+/// handle kills every process still in the job.
+#[cfg(windows)]
+struct JobHandle {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Create a Job Object for `child` and assign the child to it, best-effort.
+///
+/// Returns `None` (cleaning up any partial work) if any step fails, in which
+/// case the child still runs without a Job Object. The job is unnamed, so it
+/// scopes exactly this step's tree; `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` makes
+/// dropping the handle a reliable tree teardown.
+#[cfg(windows)]
+fn assign_job(child: &Child) -> Option<JobHandle> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    unsafe {
+        let job: HANDLE = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+
+        // Kill-on-close: dropping the last handle to the job kills every
+        // process in it, so closing the handle tears down the whole tree.
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            CloseHandle(job);
+            return None;
+        }
+
+        // Open the just-spawned child with the rights AssignProcessToJobObject
+        // requires, assign it, then close the temporary process handle.
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id());
+        if process.is_null() {
+            CloseHandle(job);
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job, process);
+        CloseHandle(process);
+        if assigned == 0 {
+            CloseHandle(job);
+            return None;
+        }
+
+        Some(JobHandle { handle: job })
+    }
+}
+
+/// Spawn the interpreter for `script`, returning a `StepProcess` wrapping the
+/// running child.
 ///
 /// The step runs in `cwd` (the workspace or the step `working-directory`) with
 /// every entry of `env` set on the child; the parent environment is inherited
 /// for entries not in `env`. Stdin is closed; stdout and stderr are piped for
 /// the caller to merge. On Unix the child is put in its own process group
-/// (best-effort: a spawn failure retries without the group).
+/// (best-effort: a spawn failure retries without the group). On Windows the
+/// child is assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// (best-effort: a failure to create or assign the job still returns the
+/// child).
 pub fn spawn(
     shell: Shell,
     script: &Path,
     cwd: &Path,
     env: &HashMap<String, String>,
-) -> Result<std::process::Child, ShellError> {
+) -> Result<StepProcess, ShellError> {
     let make_cmd = || {
         let mut cmd = Command::new(shell.program());
         cmd.args(shell.argv(script))
@@ -237,7 +383,7 @@ pub fn spawn(
     #[cfg(not(unix))]
     let child = make_cmd().spawn()?;
 
-    Ok(child)
+    Ok(StepProcess::from_child(child))
 }
 
 /// Whether an executable named `name` is on `PATH`.
@@ -309,5 +455,32 @@ mod tests {
     #[test]
     fn cmd_decorates_script() {
         assert!(Shell::Cmd.decorate("echo hi").starts_with("@echo off"));
+    }
+
+    #[test]
+    fn step_process_wait_returns_success() {
+        // A trivial step that exits 0 on every host: `exit 0` via `sh` on Unix,
+        // `cmd` on Windows.
+        #[cfg(windows)]
+        let shell = Shell::Cmd;
+        #[cfg(not(windows))]
+        let shell = Shell::Sh;
+
+        let dir = std::env::temp_dir().join(format!(
+            "forgejo-runner-agent-step-process-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = write_script(&dir, 1, shell, "exit 0").expect("write script");
+
+        let mut process = spawn(shell, &script, &dir, &HashMap::new()).expect("spawn");
+        let status = process.wait().expect("wait");
+        assert!(status.success());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,7 +40,9 @@
 //!   are available only to expressions (and secrets only for masking), never
 //!   dumped into the step env.
 //! - **Process teardown is best-effort.** Unix steps get their own process
-//!   group for a future cancel/stop; Windows Job Object teardown is deferred.
+//!   group for a future cancel/stop; Windows steps are assigned a Job Object
+//!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so dropping the handle kills the
+//!   whole tree. Mid-job cancel/stop is not yet wired.
 //!
 //! # Requirements
 //!
@@ -78,7 +80,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus};
+use std::process::ExitStatus;
 use std::sync::mpsc;
 
 use base64::Engine as _;
@@ -87,7 +89,7 @@ use serde::Deserialize;
 use crate::expr::{self, ExprEnv};
 use crate::mask::Masker;
 use crate::protocol::{ProtocolClient, ResultKind, Task};
-use crate::shell::{self, Shell, ShellError};
+use crate::shell::{self, Shell, ShellError, StepProcess};
 use crate::step_state;
 
 /// The workflow fragment for one job: a `jobs:` map the server has already
@@ -606,14 +608,12 @@ impl<'a> LogStream<'a> {
 
 /// Read a child's merged stdout/stderr, mask and stream every line, and wait
 /// for the child to exit.
-fn stream_child(mut child: Child, stream: &mut LogStream<'_>) -> Result<ExitStatus, JobError> {
+fn stream_child(mut child: StepProcess, stream: &mut LogStream<'_>) -> Result<ExitStatus, JobError> {
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| JobError::Io(io::Error::other("child stdout is not piped")))?;
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| JobError::Io(io::Error::other("child stderr is not piped")))?;
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
