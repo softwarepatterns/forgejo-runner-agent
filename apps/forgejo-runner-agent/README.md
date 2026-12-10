@@ -31,15 +31,20 @@ subcommands: `one-job` (the default when no subcommand is given), `continuous`,
   prints `forgejo-runner-agent: task id=<id>` to stderr and runs the job's
   `run:` steps (each in its own shell), streaming masked logs to Forgejo and
   reporting the result. `--wait` polls every two seconds until a task is
-  assigned or a shutdown signal arrives; `--wait-timeout` is accepted but not
-  parsed yet. `uses:` action steps are not supported and fail the job.
-- `continuous` is a stub that writes one line to stderr and exits 1 until the
-  poll loop is implemented.
+  assigned, a `--wait-timeout` fires (exit 2, `no task`), or a shutdown signal
+  arrives; `--wait-timeout` accepts a bare number of seconds or a `s`/`m`/`h`
+  unit and is ignored without `--wait`. `uses:` action steps are not supported
+  and fail the job.
+- `continuous` declares the labels and version once, then polls and runs jobs
+  (capacity one) in a loop until a shutdown signal arrives, exiting 0 on a clean
+  shutdown. A job failure is logged to stderr and the loop continues. A shutdown
+  signal is honored between jobs: one arriving mid-job waits for the job to
+  finish and report before the loop exits.
 
-Exit codes are 0 (success), 1 (generic failure / not implemented), and 2
-(usage, missing or invalid config, `keychain` requested while unimplemented, no
-task available in `one-job`, or not authenticated). Only `reveal-token` writes
-the token to stdout, and then nothing else.
+Exit codes are 0 (success, or a clean shutdown in `continuous`), 1 (generic
+failure), and 2 (usage, missing or invalid config, `keychain` requested while
+unimplemented, no task available in `one-job`, or not authenticated). Only
+`reveal-token` writes the token to stdout, and then nothing else.
 
 The configuration file is TOML:
 
@@ -77,10 +82,13 @@ labels = ["windows", "amd64"]           # required (non-empty) for one-job
   With no task it MUST print `forgejo-runner-agent: no task` to stderr and exit
   2; with a task it MUST print `forgejo-runner-agent: task id=<id>` to stderr
   and run the job's `run:` steps, exiting 0 on success and 1 on a failed job.
-  `--wait` MUST poll until a task is assigned or a shutdown signal arrives;
-  `--wait-timeout` MUST be accepted but not honored in this slice.
-- `continuous` MUST print `forgejo-runner-agent: not implemented: continuous`
-  to stderr and exit 1.
+  `--wait` MUST poll until a task is assigned, a `--wait-timeout` fires (exit 2,
+  `no task`), or a shutdown signal arrives. `--wait-timeout` MUST accept a bare
+  number of seconds or a `s`/`m`/`h` unit; an invalid value MUST exit 2; without
+  `--wait` the timeout MUST be ignored.
+- `continuous` MUST declare once, then poll and run jobs (capacity one) in a
+  loop until a shutdown signal arrives, exiting 0 on a clean shutdown. A job
+  failure MUST be logged to stderr and the loop MUST continue.
 
 ## Examples
 
@@ -107,9 +115,9 @@ cargo run -p forgejo-runner-agent -- -c config.toml clear
 # Run one job (default mode): declare + fetch one task, run its run steps
 cargo run -p forgejo-runner-agent --
 
-# Run one job, waiting for a task (--wait polls; --wait-timeout accepted, not honored yet)
+# Run one job, waiting for a task (--wait polls; --wait-timeout bounds the wait)
 cargo run -p forgejo-runner-agent -- one-job --wait --wait-timeout 30m
 
-# Poll until shutdown (exits 1 until implemented)
+# Poll and run jobs until SIGINT/SIGTERM (exits 0 on a clean shutdown)
 cargo run -p forgejo-runner-agent -- continuous
 ```

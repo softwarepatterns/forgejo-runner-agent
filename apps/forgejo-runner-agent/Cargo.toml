@@ -17,8 +17,10 @@ serde_yaml = "0.9"
 chrono = "0.4"
 # Base64 decode of `workflowPayload` when the server sends it base64-encoded.
 base64 = "0.22"
-# SIGINT/SIGTERM flag for the one-job wait loop.
-ctrlc = "3"
+# SIGINT/SIGTERM/SIGHUP shutdown flag for the one-job wait loop and the
+# continuous loop. `termination` extends ctrlc beyond Ctrl-C: SIGTERM/SIGHUP on
+# Unix and CTRL_CLOSE_EVENT on Windows (the process-parent stop signal).
+ctrlc = { version = "3", features = ["termination"] }
 toml = "0.8"
 sha2 = "0.10"
 thiserror = "2"

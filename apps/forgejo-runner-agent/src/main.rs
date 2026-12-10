@@ -17,14 +17,15 @@
 //! config and stored credential, declares the runner labels and version, and
 //! fetches exactly one task (capacity one, `tasksVersion` 0); with a task it
 //! hands off to the `job` module to run the job's `run:` steps and report
-//! results. `--wait` polls every two seconds until a task is assigned or a
-//! shutdown signal arrives. `continuous` is a stub that exits 1 until the poll
-//! loop is implemented.
+//! results. `--wait` polls every two seconds until a task is assigned, a
+//! `--wait-timeout` fires, or a shutdown signal arrives. `continuous` declares
+//! once, then polls and runs jobs (capacity one) in a loop until a shutdown
+//! signal arrives.
 //!
-//! Exit codes are 0 (success), 1 (generic failure / not implemented), and 2
-//! (usage, missing or invalid config, `keychain` requested while
-//! unimplemented, not authenticated, or no task available in `one-job`). Only
-//! `reveal-token` writes the token to stdout, and then nothing else.
+//! Exit codes are 0 (success, or a clean shutdown in `continuous`), 1 (generic
+//! failure), and 2 (usage, missing or invalid config, `keychain` requested
+//! while unimplemented, not authenticated, or no task available in `one-job`).
+//! Only `reveal-token` writes the token to stdout, and then nothing else.
 //!
 //! # Requirements
 //!
@@ -48,10 +49,13 @@
 //!   `forgejo-runner-agent: no task` to stderr and exit 2; with a task it MUST
 //!   print `forgejo-runner-agent: task id=<id>` to stderr and run the job's
 //!   `run:` steps, exiting 0 on success and 1 on a failed job. With `--wait`
-//!   set it MUST poll every two seconds until a task is assigned or a shutdown
-//!   signal arrives; `--wait-timeout` is accepted but not parsed in this slice.
-//! - `continuous` MUST print
-//!   `forgejo-runner-agent: not implemented: continuous` to stderr and exit 1.
+//!   set it MUST poll every two seconds until a task is assigned, a
+//!   `--wait-timeout` fires (exit 2, `no task`), or a shutdown signal arrives.
+//! - `continuous` MUST declare once, then poll and run jobs (capacity one) in a
+//!   loop until a shutdown signal arrives, exiting 0 on a clean shutdown. A job
+//!   failure MUST be logged to stderr and the loop MUST continue. A shutdown
+//!   signal is honored between jobs: one arriving mid-job waits for the job to
+//!   finish and report before the loop exits.
 //!
 //! # Examples
 //!
@@ -104,12 +108,13 @@ enum Commands {
     /// Run at most one job, then exit (default when no subcommand is given).
     OneJob {
         /// Wait until a task is assigned instead of exiting when none is
-        /// available. Accepted but not honored in this slice (no poll loop).
+        /// available.
         #[arg(short = 'w', long = "wait")]
         wait: bool,
 
-        /// Maximum time to wait for a task (e.g. "30m"); accepted as text, not
-        /// yet parsed or honored.
+        /// Maximum time to wait for a task when `--wait` is set: a bare number
+        /// of seconds, or a number with a `s`/`m`/`h` unit (e.g. "30s", "5m",
+        /// "1h"). Ignored when `--wait` is not set.
         #[arg(long = "wait-timeout", value_name = "DURATION")]
         wait_timeout: Option<String>,
     },
@@ -164,14 +169,6 @@ impl CmdError {
             exit_code: 1,
         }
     }
-
-    /// A stub command: exit code 1.
-    fn not_implemented(subcommand: &str) -> Self {
-        Self {
-            message: format!("not implemented: {subcommand}"),
-            exit_code: 1,
-        }
-    }
 }
 
 fn main() {
@@ -190,7 +187,7 @@ fn dispatch(cli: Cli) -> i32 {
         Commands::OneJob { wait, wait_timeout } => {
             run_one_job(cli.config.as_deref(), wait, wait_timeout.as_deref())
         }
-        Commands::Continuous => Err(CmdError::not_implemented("continuous")),
+        Commands::Continuous => run_continuous(cli.config.as_deref()),
         Commands::Bind {
             server,
             uuid,
@@ -227,22 +224,42 @@ fn file_store_for(config: &Config) -> Result<FileStore, CmdError> {
     }
 }
 
-/// Set once by the Ctrl-C / SIGTERM handler to interrupt the `--wait` poll.
+/// Seconds between `FetchTask` polls when no task is assigned.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Set once by the Ctrl-C / SIGTERM handler to request an orderly shutdown of
+/// the `one-job --wait` poll loop and the `continuous` loop.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Install a shutdown handler that flips `SHUTDOWN`. Ignored if a handler is
-/// already installed (for example by a parent in a future `continuous` mode).
+/// Install a shutdown handler that flips `SHUTDOWN`. The `ctrlc` crate (with
+/// its `termination` feature) runs the handler on Ctrl-C/SIGINT everywhere, and
+/// additionally on SIGTERM/SIGHUP on Unix and CTRL_CLOSE_EVENT on Windows. The
+/// ignored error covers the case where a handler is already installed (only one
+/// is installed per process: either `one-job --wait` or `continuous`).
 fn install_shutdown_handler() {
     let _ = ctrlc::set_handler(|| SHUTDOWN.store(true, Ordering::SeqCst));
 }
 
 /// Run `one-job`: declare labels and version, fetch one task (polling with
-/// `--wait`), run its `run:` steps, and report the outcome.
+/// `--wait`, optionally bounded by `--wait-timeout`), run its `run:` steps, and
+/// report the outcome.
 fn run_one_job(
     config_path: Option<&Path>,
     wait: bool,
-    _wait_timeout: Option<&str>,
+    wait_timeout: Option<&str>,
 ) -> Result<(), CmdError> {
+    // `--wait-timeout` only has meaning with `--wait`; otherwise it is ignored.
+    // Parsed first so an invalid value fails fast (exit 2) before any config or
+    // network I/O.
+    let timeout = if wait {
+        wait_timeout
+            .map(parse_duration_timeout)
+            .transpose()
+            .map_err(CmdError::usage)?
+    } else {
+        None
+    };
+
     let config = load_config(config_path)?;
     let server = config.server().map_err(|err| CmdError::usage(err.to_string()))?;
 
@@ -274,8 +291,14 @@ fn run_one_job(
 
     if task.is_none() && wait {
         install_shutdown_handler();
+        let started = std::time::Instant::now();
         while task.is_none() && !SHUTDOWN.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(2));
+            if timeout.is_some_and(|t| started.elapsed() >= t) {
+                // Same exit status as an empty queue: callers distinguish
+                // "no task" from "job failed".
+                return Err(CmdError::usage("no task"));
+            }
+            std::thread::sleep(POLL_INTERVAL);
             task = client
                 .fetch_task(0, 1)
                 .map_err(|err| CmdError::failure(err.to_string()))?;
@@ -293,6 +316,109 @@ fn run_one_job(
                 .map_err(|err| CmdError::failure(err.to_string()))
         }
     }
+}
+
+/// Parse a `--wait-timeout` value into a `Duration`.
+///
+/// A bare number is seconds; a trailing `s`, `m`, or `h` unit multiplies the
+/// number by 1, 60, or 3600 seconds respectively (`30s`, `5m`, `1h`). Any
+/// other form (empty, non-numeric, or an unknown unit) is an error the caller
+/// maps to exit code 2 (usage).
+fn parse_duration_timeout(value: &str) -> Result<Duration, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "--wait-timeout requires a duration like \"30s\", \"5m\", or \"1h\"".to_string(),
+        );
+    }
+
+    let (digits, unit) = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .map(|index| trimmed.split_at(index))
+        .unwrap_or((trimmed, ""));
+
+    if digits.is_empty() {
+        return Err(format!("invalid --wait-timeout {trimmed:?}: missing a number"));
+    }
+
+    let seconds: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid --wait-timeout {trimmed:?}: {digits:?} is not a number"))?;
+
+    let multiplier: u64 = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        other => {
+            return Err(format!(
+                "invalid --wait-timeout {trimmed:?}: unknown unit {other:?}; expected \"s\", \"m\", or \"h\""
+            ));
+        }
+    };
+
+    let total = seconds
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("--wait-timeout {trimmed:?} is too large"))?;
+
+    Ok(Duration::from_secs(total))
+}
+
+/// Run `continuous`: declare once, then poll and run jobs (capacity one) in a
+/// loop until a shutdown signal arrives.
+///
+/// A shutdown signal is honored between jobs only: if one arrives while a job
+/// is running, the current job runs to completion and reports its result before
+/// the loop exits 0. A job failure is logged to stderr and the loop continues;
+/// a fetch error is logged and the loop retries after a poll interval.
+fn run_continuous(config_path: Option<&Path>) -> Result<(), CmdError> {
+    let config = load_config(config_path)?;
+    let server = config.server().map_err(|err| CmdError::usage(err.to_string()))?;
+
+    let labels = config.labels().map_err(|err| CmdError::usage(err.to_string()))?;
+    if labels.is_empty() {
+        return Err(CmdError::usage(
+            "labels must be a non-empty list in config for continuous",
+        ));
+    }
+
+    let file_store = file_store_for(&config)?;
+    let credential = file_store
+        .load(&server)
+        .map_err(|err| CmdError::failure(err.to_string()))?
+        .ok_or_else(|| CmdError::usage("not authenticated"))?;
+
+    let client = protocol::ProtocolClient::new(&server, credential.uuid, credential.token)
+        .map_err(|err| CmdError::failure(err.to_string()))?;
+
+    // Declare once at start: labels and version are the capability contract for
+    // every job this invocation may claim.
+    client
+        .declare(config.version(), labels)
+        .map_err(|err| CmdError::failure(err.to_string()))?;
+
+    install_shutdown_handler();
+
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        match client.fetch_task(0, 1) {
+            Ok(Some(task)) => {
+                eprintln!("forgejo-runner-agent: task id={}", task.id);
+                // Capacity one: no fetch happens while a job runs. A job error
+                // is logged and the loop continues unless a shutdown signal was
+                // received during the job (checked at the top of the loop).
+                if let Err(err) = job::run_job(&task, config.data_dir(), &client) {
+                    eprintln!("forgejo-runner-agent: job failed: {err}");
+                }
+            }
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(err) => {
+                eprintln!("forgejo-runner-agent: fetch task failed: {err}");
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+    }
+
+    // Clean shutdown received between jobs: exit 0.
+    Ok(())
 }
 
 fn run_bind(
@@ -366,5 +492,82 @@ fn run_reveal_token(config_path: Option<&Path>) -> Result<(), CmdError> {
         None => Err(CmdError::usage(format!(
             "no registration credential stored for server {server}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_timeout_plain_number_is_seconds() {
+        assert_eq!(
+            parse_duration_timeout("30").expect("seconds"),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn wait_timeout_suffixes() {
+        assert_eq!(
+            parse_duration_timeout("30s").expect("s"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_duration_timeout("5m").expect("m"),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_duration_timeout("1h").expect("h"),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            parse_duration_timeout("2h").expect("h"),
+            Duration::from_secs(7200)
+        );
+    }
+
+    #[test]
+    fn wait_timeout_trims_whitespace() {
+        assert_eq!(
+            parse_duration_timeout(" 45 ").expect("trimmed"),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn wait_timeout_zero_is_valid() {
+        assert_eq!(parse_duration_timeout("0").expect("zero"), Duration::ZERO);
+    }
+
+    #[test]
+    fn wait_timeout_rejects_empty() {
+        assert!(parse_duration_timeout("").is_err());
+        assert!(parse_duration_timeout("   ").is_err());
+    }
+
+    #[test]
+    fn wait_timeout_rejects_missing_number() {
+        assert!(parse_duration_timeout("s").is_err());
+        assert!(parse_duration_timeout("m").is_err());
+        assert!(parse_duration_timeout("h").is_err());
+    }
+
+    #[test]
+    fn wait_timeout_rejects_unknown_unit() {
+        assert!(parse_duration_timeout("30x").is_err());
+        assert!(parse_duration_timeout("30ms").is_err());
+        assert!(parse_duration_timeout("30ss").is_err());
+    }
+
+    #[test]
+    fn wait_timeout_rejects_negative_and_fractional() {
+        assert!(parse_duration_timeout("-30s").is_err());
+        assert!(parse_duration_timeout("1.5h").is_err());
+    }
+
+    #[test]
+    fn wait_timeout_rejects_overflow() {
+        assert!(parse_duration_timeout("18446744073709551616s").is_err());
     }
 }
