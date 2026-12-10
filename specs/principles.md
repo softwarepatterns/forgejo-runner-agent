@@ -8,9 +8,9 @@ where the agent runs, how jobs execute, and what form the shipped program takes.
 ## Why
 
 Jobs that need a particular OS, architecture, or host-local material cannot run
-on a generic multi-tenant worker. Matching must be explicit. The agent must live
-**inside** a trusted machine or VM as an internal actor. The installable unit is
-one binary operators place on machines they control.
+on a generic multi-tenant worker. Matching must be explicit. The agent runs as a
+process on a trusted machine or VM. The installable unit is one foreground
+binary operators place on machines they control.
 
 ## Where
 
@@ -20,12 +20,13 @@ VM, macOS laptop or VM) and every release of that binary.
 ## Mental Model
 
 - **`forgejo-runner-agent`** — this product’s binary (not upstream
-  `forgejo-runner`). Service and control client are the same executable.
-- **Agent** — the process running **inside** a trusted machine or VM: it is an
-  internal actor on that OS, not a hypervisor and not an isolator of untrusted
+  `forgejo-runner`). One foreground program; modes **one-job** (default) and
+  **continuous** (see process model).
+- **Agent** — the process on a trusted machine or VM that declares labels,
+  claims jobs, and runs steps on that OS. It does not virtualize or sandbox
   jobs.
-- **Trusted host** — the machine or VM where the agent is installed; that
-  boundary is the trust and blast-radius boundary for every job the agent runs.
+- **Trusted host** — the machine or VM where the agent is installed. That host
+  is the security boundary for every job the agent runs.
 - **Capability** — a property a job may require (for example `windows`, `amd64`,
   `signing`).
 - **Label** — the Forgejo Actions name the agent declares for a capability and a
@@ -35,18 +36,21 @@ VM, macOS laptop or VM) and every release of that binary.
 - **Run step** — a step with `run:` executed by a **shell** (interpreter
   process). This product executes run steps only.
 - **Shell** — the interpreter that runs a `run:` script (bash, sh, pwsh,
-  powershell, cmd, …).
-- **Action step** — a step with `uses:` (remote/local/docker action). Not
-  executed by this product.
+  powershell, cmd, and other configured interpreters).
+- **Action step** — a step with `uses:` (remote, local, or container action).
+  Not executed by this product.
 - **Waiting job** — assignable job with no runner yet; waits until a matching
   online agent claims it.
-- **Runner protocol** — Forgejo Connect HTTP API for declare/fetch/report;
-  distinct from Forgejo REST (`/api/v1`) for register/inspect.
+- **Runner protocol** — Forgejo Connect HTTP API for declare, fetch, and report;
+  distinct from Forgejo REST (`/api/v1`) for register and inspect.
 - **Registration credential** — runner `uuid` and `token` from Forgejo
-  registration; authenticates the runner protocol.
+  registration; the agent’s only Forgejo auth for the runner protocol (not a
+  user PAT or OS login).
 - **Job token (`FORGEJO_TOKEN`)** — automatic token Forgejo places on the
-  **task** when the job is assigned; the agent injects it into step env. Not an
-  install-time secret.
+  **task** when the job is assigned; the agent injects it into step env. Not
+  runner login and not an install-time secret.
+- **Actions secrets / variables** — job maps delivered on the task from Forgejo;
+  secrets are auto-masked in logs (see secrets-and-variables specification).
 
 ## Requirements
 
@@ -55,22 +59,26 @@ runner labels. A job demands capabilities only via `runs-on`. The agent accepts
 a job only when it holds every label in that job’s `runs-on` list.
 
 **Waiting is the match mechanism.** WHEN no online agent holds every required
-label, the job MUST remain waiting. The agent MUST NOT clear that wait by
-widening labels or claiming unmatched jobs.
+label, the job MUST remain waiting. The agent MUST NOT accept unmatched jobs or
+change labels to force a match.
 
 **Trusted host, no job isolation.** The agent MUST run as a process on the
 installed machine or VM OS. It NEVER provides a sandbox, container backend, or
 LXC backend for jobs. Callers who need isolation between jobs MUST use separate
 machines or VMs (separate installs), not features of this agent.
 
-**Agent inside the boundary.** `forgejo-runner-agent` is named and designed as
-an in-machine agent. It MUST NOT be confused with upstream `forgejo-runner` on
-PATH, in packages, or in docs.
+**Distinct binary name.** The product binary is `forgejo-runner-agent`. It MUST
+NOT be named or packaged as upstream `forgejo-runner`.
+
+**Foreground process.** The agent runs as a foreground program (one-job or
+continuous). Stop is an OS signal (for example Ctrl-C / SIGTERM). Local logs are
+stdout/stderr; job logs also go to Forgejo. Details: process model
+specification.
 
 **Run steps only.** The agent MUST execute `run:` steps. It MUST NOT execute
 `uses:` action steps.
 
-**Capacity one.** The service MUST run at most one job at a time per install.
+**Capacity one.** The process MUST run at most one job at a time per install.
 
 **Whole job.** Claiming a task takes the entire job. The agent MUST run that
 job’s run steps and report outcomes; it MUST NOT claim a job it will not
@@ -78,15 +86,15 @@ execute.
 
 **One program shape.** One Rust program built per target OS and architecture
 (`cfg` for OS-specific behavior). Situations differ by labels, configuration,
-and packaging—NEVER by a second executor for the same protocol and host
-semantics.
+packaging, and run mode—NEVER by a second executor for the same protocol and
+host execution model.
 
 **JSON runner protocol.** HTTP JSON bodies for the runner protocol. Build and
 runtime MUST NOT require generating or compiling protobuf stubs to run.
 
 **Credentials stay off the release.** Release artifacts MUST NOT embed live
-registration uuid/token pairs or an estate-only forced instance binding.
-Install binds server URL and registration credential separately from the
+registration uuid/token pairs or a fixed production server URL and credential
+set. Install binds server URL and registration credential separately from the
 versioned binary.
 
 **Separate shell per run step.** Each `run:` step MUST start a new shell
@@ -96,10 +104,10 @@ step model.
 ## Consequences
 
 Laptops and intermittent VMs are valid: jobs wait until those agents are
-online. Signing and other host-local material work because the agent shares the
-machine’s user/OS environment. Concurrent untrusted tenants are not a supported
-deployment; split VMs instead. The binary name avoids collision with upstream
-`forgejo-runner`.
+online. one-job fits ephemeral VMs; continuous fits long-running hosts. Signing
+and host-local material work because the agent shares the machine’s user and OS
+environment. Concurrent untrusted jobs on one host are not supported; use
+separate VMs. The binary name avoids collision with upstream `forgejo-runner`.
 
 ## Alternatives
 

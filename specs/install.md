@@ -3,32 +3,32 @@
 ## What
 
 How `forgejo-runner-agent` is placed on a **trusted machine or VM**: versioned
-binary, minimal install configuration, registration bind, and an OS supervisor
-for the service role.
+binary, minimal install configuration, registration bind, and how the OS or
+cloud starts the **foreground** process (one-job or continuous).
 
 ## Why
 
-Operators bring machines they trust. The agent must install as a clear binary
-inside that boundary, stay running as appropriate for the situation, and never
-ship registration secrets in the release.
+Operators install on machines they trust. The agent must be a versioned binary
+on that host, started as a normal main process, without registration secrets in
+the release.
 
 ## Where
 
-Linux (including fly.io-style VMs/instances), Windows laptops or VMs, and macOS
-laptops or VMs where this product’s packages or images are used.
+Linux (including fly.io-style VMs and instances), Windows laptops or VMs, and
+macOS laptops or VMs where this product’s packages or images are used.
 
 ## Mental Model
 
 - **Release artifact** — versioned `forgejo-runner-agent` binary (and package
   wrappers: container image, Homebrew, MSI/Scoop) without registration secrets.
-- **Install** — one placement on one machine/VM (data directory, config, labels,
-  credentials): the trust unit and singleton service unit.
+- **Install** — one placement on one machine or VM (data directory, config,
+  labels, credentials).
 - **Install configuration** — minimal local settings: Forgejo server base URL,
-  label list, data paths; registration credential via auth bind. Server and
-  runner lifecycle beyond that use the **Forgejo API** (or UI), not a second
-  product control plane on the server.
-- **Supervisor** — OS or container mechanism that starts the **service** role
-  and restarts it on failure (container init, LaunchAgent, Scheduled Task).
+  label list, data paths; registration credential via auth bind. Runner
+  registration and inspection on the server use the **Forgejo API** or UI.
+- **Process parent** — cloud-init, container entrypoint, interactive shell, or
+  OS unit that **execs** the agent in one-job or continuous mode as the main
+  process (not a local control RPC).
 
 ## Requirements
 
@@ -36,37 +36,43 @@ laptops or VMs where this product’s packages or images are used.
 that OS and architecture. Packaging MAY wrap it but MUST resolve to running that
 binary.
 
-**Trusted machine or VM.** Install docs and packaging MUST treat the target as a
-trusted host. The product MUST NOT describe itself as providing multi-tenant job
-isolation on a shared host.
+**Trusted machine or VM.** Install documentation and packaging MUST treat the
+target as a trusted host. The product MUST NOT claim multi-tenant job isolation
+on a shared host.
 
 **Minimal local config.** Local configuration MUST stay minimal (server URL,
-labels, paths, store choice). Runner registration, listing, and job inspection
-against Forgejo MUST use Forgejo’s HTTP APIs (or human UI), not a proprietary
-server-side agent API.
+labels, paths, store choice, mode-related flags such as wait). Runner
+registration, listing, and job inspection against Forgejo MUST use Forgejo’s
+HTTP APIs or UI.
 
 **Install-time binding.** Server URL, labels, and registration credential MUST
 be supplied at install or explicit bind—NEVER baked into the published release
 as the live uuid/token.
 
-**Supervisor by situation.**
+**Start the binary.** Parents MUST start `forgejo-runner-agent` in the chosen
+mode as the foreground main process. one-job MUST exit when done (oneshot).
+continuous MUST run under a long-running unit that stops the process with
+SIGTERM or the platform equivalent.
 
-- Linux container/VM agent installs MUST run the service under a PID 1 that
-  reaps children and forwards stop signals.
-- macOS laptop installs MUST use a LaunchAgent with keep-alive in the logged-in
-  user session.
-- Windows laptop installs MUST use a logon Scheduled Task (or equivalent user
-  session start) in the logged-in user session.
+**Supervisor pairing.**
 
-**macOS job PATH.** WHEN started by launchd, the service MUST establish a usable
-default PATH for run steps (or install `env` that does), so steps do not depend
-on an interactive shell profile.
+- one-job: oneshot or run-once entrypoints; MUST NOT restart in a loop that
+  repeatedly claims jobs without an explicit re-invoke.
+- continuous: long-running unit or LaunchAgent/Scheduled Task MAY restart on
+  failure; stop MUST deliver a termination signal to the agent process.
+- Linux containers: PID 1 MUST reap children and forward stop signals to the
+  agent when the agent is the supervised workload.
+- macOS/Windows laptop continuous: user-session start so signing material in
+  that session remains reachable.
+
+**macOS job PATH.** WHEN started by launchd, the process MUST establish a usable
+default PATH for run steps (or install `env` that does).
 
 ## Consequences
 
-Each VM or laptop is one trust domain and typically one install. fly.io-style
-hosts get image + init. Laptops get user-session supervisors for Keychain/certs.
-More isolation means more VMs, each with its own agent install.
+Ephemeral VMs: boot, one-job (often with wait), exit, teardown. Long-running
+hosts: continuous under a unit; stop sends SIGTERM. Each VM or laptop is one
+trust domain. Separate trust domains require separate VMs or installs.
 
 ## Alternatives
 
