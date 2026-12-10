@@ -18,15 +18,20 @@
 //! Responses are parsed loosely — unknown fields are ignored — so the client
 //! tolerates server additions without recompiling.
 //!
-//! This slice only declares and fetches a task. It does not run jobs, stream
-//! logs, or update task state; `UpdateTask` / `UpdateLog` belong to a later
-//! slice.
+//! In addition to declaring and fetching, this module owns the two reporting
+//! RPCs the process uses while and after running a job: `UpdateLog` (stream
+//! masked log rows with an ack index) and `UpdateTask` (terminal job result).
+//! It does not run jobs itself; the `job` module drives these calls.
 //!
 //! # Requirements
 //!
 //! - TLS MUST use rustls; there MUST be no insecure (skip-verify) option.
-//! - `Declare` and `FetchTask` MUST send `x-runner-uuid` and `x-runner-token`.
+//! - `Declare`, `FetchTask`, `UpdateLog`, and `UpdateTask` MUST send
+//!   `x-runner-uuid` and `x-runner-token`.
 //! - `FetchTask` MUST send `tasksVersion` and `taskCapacity` as JSON numbers.
+//! - `UpdateTask` MUST send the terminal result as a JSON number in `state`.
+//! - `UpdateLog` MUST send `taskId`, `index`, `noMore`, and timestamped rows
+//!   with proto JSON camelCase field names.
 //! - A non-2xx response MUST surface as an error carrying the status and body.
 //! - The registration token MUST never be logged.
 //!
@@ -46,6 +51,8 @@
 //!     None => println!("no task"),
 //! }
 //! ```
+
+use std::collections::HashMap;
 
 use reqwest::header::CONTENT_TYPE;
 use reqwest::StatusCode;
@@ -112,6 +119,48 @@ impl ProtocolClient {
         let bytes = self.post_auth("/api/actions/runner.v1.RunnerService/FetchTask", &body)?;
         let response: FetchTaskResponse = serde_json::from_slice(&bytes)?;
         Ok(response.task)
+    }
+
+    /// Stream one batch of log rows for `task_id` and return the server's ack
+    /// index.
+    ///
+    /// `index` is the starting index of the batch; each row is an RFC 3339
+    /// timestamp plus a content string. `no_more` tells the server this is the
+    /// final batch for the task.
+    pub fn update_log(
+        &self,
+        task_id: i64,
+        index: i64,
+        rows: &[(String, String)],
+        no_more: bool,
+    ) -> Result<i64, ProtocolError> {
+        let body = UpdateLogRequest {
+            task_id,
+            index,
+            rows: rows
+                .iter()
+                .map(|(time, content)| LogRow {
+                    time: time.clone(),
+                    content: content.clone(),
+                })
+                .collect(),
+            no_more,
+        };
+        let bytes = self.post_auth("/api/actions/runner.v1.RunnerService/UpdateLog", &body)?;
+        let response: UpdateLogResponse = serde_json::from_slice(&bytes)?;
+        Ok(response.ack_index)
+    }
+
+    /// Report the terminal `result` for `task_id`.
+    pub fn update_task(&self, task_id: i64, result: ResultKind) -> Result<(), ProtocolError> {
+        let body = UpdateTaskRequest {
+            state: TaskState {
+                id: task_id,
+                result: result as i32,
+            },
+        };
+        self.post_auth("/api/actions/runner.v1.RunnerService/UpdateTask", &body)?;
+        Ok(())
     }
 
     /// POST a JSON body with the runner auth headers, returning the raw
@@ -200,12 +249,78 @@ struct FetchTaskResponse {
     tasks_version: i64,
 }
 
-/// A runner task (one job attempt). This slice only reads `id`; the execution
-/// fields (`workflowPayload`, `context`, `secrets`, `vars`, `needs`) are
-/// ignored until job execution is implemented.
+/// A runner task (one job attempt): the job `id`, the workflow fragment for
+/// this job, the context struct, and the job `secrets` / `vars` maps.
+///
+/// `workflowPayload` is `serde_json::Value` because the server may deliver the
+/// YAML as a UTF-8 string or as a base64-encoded string; the `job` module
+/// resolves the exact form. `needs` (prior job outputs) is deliberately absent
+/// until the expression engine reads it.
 #[derive(Debug, Deserialize)]
 pub struct Task {
     pub id: i64,
+    #[serde(default, rename = "workflowPayload")]
+    pub workflow_payload: Option<serde_json::Value>,
+    #[serde(default)]
+    pub context: Option<serde_json::Value>,
+    #[serde(default)]
+    pub secrets: HashMap<String, String>,
+    /// Non-secret job variables. Deserialized but not yet consumed: the
+    /// expression engine reads them in a later slice.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub vars: HashMap<String, String>,
+}
+
+/// The terminal result reported in `UpdateTask`. Serialized as a JSON number
+/// matching the proto `Result` enum. `Unspecified` / `Cancelled` / `Skipped`
+/// are part of the protocol but not yet produced by this slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ResultKind {
+    Unspecified = 0,
+    Success = 1,
+    Failure = 2,
+    Cancelled = 3,
+    Skipped = 4,
+}
+
+/// The `UpdateLog` request body (proto JSON camelCase).
+#[derive(Debug, Serialize)]
+struct UpdateLogRequest {
+    #[serde(rename = "taskId")]
+    task_id: i64,
+    index: i64,
+    rows: Vec<LogRow>,
+    #[serde(rename = "noMore")]
+    no_more: bool,
+}
+
+/// One log row: RFC 3339 timestamp plus masked content.
+#[derive(Debug, Serialize)]
+struct LogRow {
+    time: String,
+    content: String,
+}
+
+/// The `UpdateLog` response body: the acknowledged index.
+#[derive(Debug, Deserialize)]
+struct UpdateLogResponse {
+    #[serde(default, rename = "ackIndex")]
+    ack_index: i64,
+}
+
+/// The `UpdateTask` request body: terminal task state.
+#[derive(Debug, Serialize)]
+struct UpdateTaskRequest {
+    state: TaskState,
+}
+
+/// Task state carried in `UpdateTask`.
+#[derive(Debug, Serialize)]
+struct TaskState {
+    id: i64,
+    result: i32,
 }
 
 /// Errors produced by the runner protocol client.
@@ -274,5 +389,52 @@ mod tests {
         };
         let json = serde_json::to_string(&request).expect("serialize");
         assert_eq!(json, r#"{"tasksVersion":0,"taskCapacity":1}"#);
+    }
+
+    #[test]
+    fn task_deserializes_workflow_payload_and_secrets() {
+        let json = r#"{
+            "id": 7,
+            "workflowPayload": "name: ci\njobs:\n  build:\n    runs-on: [windows]\n    steps:\n      - run: echo hi\n",
+            "context": {"forgejo": {"token": "jobtoken"}},
+            "secrets": {"API_KEY": "hunter2"},
+            "vars": {"MODE": "prod"}
+        }"#;
+        let task: Task = serde_json::from_str(json).expect("parse");
+        assert_eq!(task.id, 7);
+        let payload = task.workflow_payload.expect("payload present");
+        assert!(payload.as_str().expect("string").contains("jobs:"));
+        assert_eq!(task.secrets.get("API_KEY").map(String::as_str), Some("hunter2"));
+        assert_eq!(task.vars.get("MODE").map(String::as_str), Some("prod"));
+    }
+
+    #[test]
+    fn update_log_request_serializes_camel_case() {
+        let request = UpdateLogRequest {
+            task_id: 123,
+            index: 0,
+            rows: vec![LogRow {
+                time: "2020-01-01T00:00:00Z".to_string(),
+                content: "line".to_string(),
+            }],
+            no_more: false,
+        };
+        let json = serde_json::to_string(&request).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"taskId":123,"index":0,"rows":[{"time":"2020-01-01T00:00:00Z","content":"line"}],"noMore":false}"#
+        );
+    }
+
+    #[test]
+    fn update_task_request_serializes_result_as_number() {
+        let request = UpdateTaskRequest {
+            state: TaskState {
+                id: 123,
+                result: ResultKind::Success as i32,
+            },
+        };
+        let json = serde_json::to_string(&request).expect("serialize");
+        assert_eq!(json, r#"{"state":{"id":123,"result":1}}"#);
     }
 }

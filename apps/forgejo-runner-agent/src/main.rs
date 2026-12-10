@@ -4,8 +4,8 @@
 //!
 //! Parse the operator's command line for `forgejo-runner-agent` and dispatch to
 //! the selected mode. This file owns the clap surface and the process exit
-//! status. It declares and claims work over the runner protocol but does not
-//! run jobs.
+//! status. It declares and claims work over the runner protocol, and — for
+//! `one-job` — runs the claimed job's `run:` steps.
 //!
 //! # Design
 //!
@@ -15,8 +15,10 @@
 //! `reveal-token`. `bind`, `clear`, `status`, and `reveal-token` operate on the
 //! registration credential store and are implemented. `one-job` loads the
 //! config and stored credential, declares the runner labels and version, and
-//! fetches exactly one task (capacity one, `tasksVersion` 0); it does not run
-//! the job in this slice. `continuous` is a stub that exits 1 until the poll
+//! fetches exactly one task (capacity one, `tasksVersion` 0); with a task it
+//! hands off to the `job` module to run the job's `run:` steps and report
+//! results. `--wait` polls every two seconds until a task is assigned or a
+//! shutdown signal arrives. `continuous` is a stub that exits 1 until the poll
 //! loop is implemented.
 //!
 //! Exit codes are 0 (success), 1 (generic failure / not implemented), and 2
@@ -42,10 +44,12 @@
 //!   credential; a missing credential MUST exit 2 as not authenticated, and a
 //!   missing or empty `labels` list MUST exit 2 as a usage error.
 //! - `one-job` MUST declare the runner version and labels, then fetch one task.
-//!   With no task it MUST print `forgejo-runner-agent: no task` to stderr and
-//!   exit 2; with a task it MUST print `forgejo-runner-agent: task id=<id>` to
-//!   stderr and exit 0 without running the job. `--wait` / `--wait-timeout`
-//!   MUST be accepted but not honored in this slice.
+//!   With no task (and `--wait` not set) it MUST print
+//!   `forgejo-runner-agent: no task` to stderr and exit 2; with a task it MUST
+//!   print `forgejo-runner-agent: task id=<id>` to stderr and run the job's
+//!   `run:` steps, exiting 0 on success and 1 on a failed job. With `--wait`
+//!   set it MUST poll every two seconds until a task is assigned or a shutdown
+//!   signal arrives; `--wait-timeout` is accepted but not parsed in this slice.
 //! - `continuous` MUST print
 //!   `forgejo-runner-agent: not implemented: continuous` to stderr and exit 1.
 //!
@@ -62,10 +66,15 @@
 
 mod config;
 mod credential;
+mod job;
+mod mask;
 mod protocol;
+mod shell;
 mod store;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
@@ -176,11 +185,8 @@ fn dispatch(cli: Cli) -> i32 {
     });
 
     let result = match command {
-        Commands::OneJob { .. } => {
-            // `--wait` and `--wait-timeout` are accepted but not honored in
-            // this slice: one-job fetches exactly one task and does not poll on
-            // an empty queue. The wait loop arrives with job execution.
-            run_one_job(cli.config.as_deref())
+        Commands::OneJob { wait, wait_timeout } => {
+            run_one_job(cli.config.as_deref(), wait, wait_timeout.as_deref())
         }
         Commands::Continuous => Err(CmdError::not_implemented("continuous")),
         Commands::Bind {
@@ -219,9 +225,22 @@ fn file_store_for(config: &Config) -> Result<FileStore, CmdError> {
     }
 }
 
-/// Run `one-job`: declare labels and version, fetch one task, and report the
-/// outcome without running the job (execution is a later slice).
-fn run_one_job(config_path: Option<&Path>) -> Result<(), CmdError> {
+/// Set once by the Ctrl-C / SIGTERM handler to interrupt the `--wait` poll.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Install a shutdown handler that flips `SHUTDOWN`. Ignored if a handler is
+/// already installed (for example by a parent in a future `continuous` mode).
+fn install_shutdown_handler() {
+    let _ = ctrlc::set_handler(|| SHUTDOWN.store(true, Ordering::SeqCst));
+}
+
+/// Run `one-job`: declare labels and version, fetch one task (polling with
+/// `--wait`), run its `run:` steps, and report the outcome.
+fn run_one_job(
+    config_path: Option<&Path>,
+    wait: bool,
+    _wait_timeout: Option<&str>,
+) -> Result<(), CmdError> {
     let config = load_config(config_path)?;
     let server = config.server().map_err(|err| CmdError::usage(err.to_string()))?;
 
@@ -247,14 +266,29 @@ fn run_one_job(config_path: Option<&Path>) -> Result<(), CmdError> {
         .declare(config.version(), labels)
         .map_err(|err| CmdError::failure(err.to_string()))?;
 
-    match client
+    let mut task = client
         .fetch_task(0, 1)
-        .map_err(|err| CmdError::failure(err.to_string()))?
-    {
+        .map_err(|err| CmdError::failure(err.to_string()))?;
+
+    if task.is_none() && wait {
+        install_shutdown_handler();
+        while task.is_none() && !SHUTDOWN.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(2));
+            task = client
+                .fetch_task(0, 1)
+                .map_err(|err| CmdError::failure(err.to_string()))?;
+        }
+        if task.is_none() {
+            return Err(CmdError::usage("no task (interrupted)"));
+        }
+    }
+
+    match task {
         None => Err(CmdError::usage("no task")),
         Some(task) => {
             eprintln!("forgejo-runner-agent: task id={}", task.id);
-            Ok(())
+            job::run_job(&task, config.data_dir(), &client)
+                .map_err(|err| CmdError::failure(err.to_string()))
         }
     }
 }

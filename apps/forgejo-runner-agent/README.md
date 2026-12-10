@@ -28,9 +28,11 @@ subcommands: `one-job` (the default when no subcommand is given), `continuous`,
 - `one-job` loads the config and stored credential, declares the runner labels
   and version, and fetches exactly one task (capacity one). With no task it
   prints `forgejo-runner-agent: no task` to stderr and exits 2; with a task it
-  prints `forgejo-runner-agent: task id=<id>` to stderr and exits 0 without
-  running the job (execution is a later slice). `--wait` / `--wait-timeout` are
-  accepted but not honored yet.
+  prints `forgejo-runner-agent: task id=<id>` to stderr and runs the job's
+  `run:` steps (each in its own shell), streaming masked logs to Forgejo and
+  reporting the result. `--wait` polls every two seconds until a task is
+  assigned or a shutdown signal arrives; `--wait-timeout` is accepted but not
+  parsed yet. `uses:` action steps are not supported and fail the job.
 - `continuous` is a stub that writes one line to stderr and exits 1 until the
   poll loop is implemented.
 
@@ -74,8 +76,9 @@ labels = ["windows", "amd64"]           # required (non-empty) for one-job
 - `one-job` MUST declare the runner version and labels, then fetch one task.
   With no task it MUST print `forgejo-runner-agent: no task` to stderr and exit
   2; with a task it MUST print `forgejo-runner-agent: task id=<id>` to stderr
-  and exit 0 without running the job. `--wait` / `--wait-timeout` MUST be
-  accepted but not honored in this slice.
+  and run the job's `run:` steps, exiting 0 on success and 1 on a failed job.
+  `--wait` MUST poll until a task is assigned or a shutdown signal arrives;
+  `--wait-timeout` MUST be accepted but not honored in this slice.
 - `continuous` MUST print `forgejo-runner-agent: not implemented: continuous`
   to stderr and exit 1.
 
@@ -101,10 +104,10 @@ cargo run -p forgejo-runner-agent -- -c config.toml reveal-token
 # Clear the stored credential for the configured server
 cargo run -p forgejo-runner-agent -- -c config.toml clear
 
-# Run one job (default mode): declare + fetch one task, exit 0/2
+# Run one job (default mode): declare + fetch one task, run its run steps
 cargo run -p forgejo-runner-agent --
 
-# Run one job, waiting for a task (--wait accepted, not honored yet)
+# Run one job, waiting for a task (--wait polls; --wait-timeout accepted, not honored yet)
 cargo run -p forgejo-runner-agent -- one-job --wait --wait-timeout 30m
 
 # Poll until shutdown (exits 1 until implemented)

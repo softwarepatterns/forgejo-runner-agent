@@ -11,6 +11,14 @@ clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Workflow payload parsing (task `workflowPayload` is YAML for one job).
+serde_yaml = "0.9"
+# Log-row timestamps in RFC 3339 for UpdateLog.
+chrono = "0.4"
+# Base64 decode of `workflowPayload` when the server sends it base64-encoded.
+base64 = "0.22"
+# SIGINT/SIGTERM flag for the one-job wait loop.
+ctrlc = "3"
 toml = "0.8"
 sha2 = "0.10"
 thiserror = "2"
