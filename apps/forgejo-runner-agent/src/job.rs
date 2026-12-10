@@ -23,18 +23,22 @@
 //!
 //! # Scoped simplifications (this slice)
 //!
-//! - **Expressions are not evaluated.** `run:` text is passed through literal;
-//!   `${{ }}` is deferred to the expression engine. Fields other than `run`,
-//!   `shell`, `working-directory`, and `continue-on-error` are ignored.
+//! - **Expressions support a fixed subset.** `if:` and `${{ }}` in `run`,
+//!   `shell`, `working-directory`, and `env` are evaluated by the `expr`
+//!   module (contexts, `==`/`!=`, `&&`/`||`/`!`, status functions);
+//!   unsupported constructs fail the step. `continue-on-error` as an
+//!   expression is not yet evaluated.
 //! - **`workflowPayload` is accepted in both server forms.** The YAML string is
 //!   used directly when it contains `jobs:`; otherwise it is treated as
 //!   base64 (base64 cannot contain `:`), decoded, and then parsed. A JSON
 //!   object payload is an error.
-//! - **Between-step state is deferred.** `FORGEJO_ENV` / `FORGEJO_OUTPUT` /
-//!   `FORGEJO_PATH` are not read or applied yet; steps do not share env.
-//! - **Secrets/vars are not injected wholesale.** Only `FORGEJO_WORKSPACE`,
-//!   `FORGEJO_TOKEN`, and `GITHUB_TOKEN` are set on each step; the task maps
-//!   are used solely for masking (secrets) and never dumped into the env.
+//! - **Between-step state is applied.** `FORGEJO_ENV` / `FORGEJO_OUTPUT` /
+//!   `FORGEJO_PATH` (and `GITHUB_*` aliases) are read after each step and
+//!   applied to later steps; job-level `env` is not yet read.
+//! - **Secrets/vars are not injected wholesale.** `FORGEJO_WORKSPACE`, the job
+//!   token, and the step state files are set on each step; secrets and vars
+//!   are available only to expressions (and secrets only for masking), never
+//!   dumped into the step env.
 //! - **Process teardown is best-effort.** Unix steps get their own process
 //!   group for a future cancel/stop; Windows Job Object teardown is deferred.
 //!
@@ -45,6 +49,13 @@
 //!   unsupported.
 //! - Every `run:` step MUST run in workflow order; on failure without
 //!   `continue-on-error`, later steps MUST NOT run.
+//! - A step `if:` that evaluates false MUST skip the step; a bad expression
+//!   MUST fail the step, never pass raw `${{ }}` to the shell.
+//! - `run`, `shell`, `working-directory`, and step `env` values MUST be
+//!   interpolated before the shell starts.
+//! - After each step (success or `continue-on-error`), `FORGEJO_ENV` /
+//!   `FORGEJO_OUTPUT` / `FORGEJO_PATH` MUST be applied to later steps; a hard
+//!   failure MUST NOT apply them.
 //! - The job token, when present, MUST be exposed as `FORGEJO_TOKEN` and
 //!   `GITHUB_TOKEN` and MUST be masked in every log.
 //! - Every log line MUST be masked before local stdout or `UpdateLog`.
@@ -73,9 +84,11 @@ use std::sync::mpsc;
 use base64::Engine as _;
 use serde::Deserialize;
 
+use crate::expr::{self, ExprEnv};
 use crate::mask::Masker;
 use crate::protocol::{ProtocolClient, ResultKind, Task};
 use crate::shell::{self, Shell, ShellError};
+use crate::step_state;
 
 /// The workflow fragment for one job: a `jobs:` map the server has already
 /// expanded to this job only.
@@ -96,6 +109,8 @@ struct Job {
 #[derive(Debug, Deserialize)]
 struct Step {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     run: Option<String>,
@@ -107,6 +122,10 @@ struct Step {
     shell: Option<String>,
     #[serde(default, rename = "working-directory")]
     working_directory: Option<String>,
+    #[serde(default, rename = "if")]
+    if_: Option<String>,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
 }
 
 impl Step {
@@ -132,6 +151,8 @@ pub enum JobError {
     Workflow(String),
     #[error("action step is not supported: {0}")]
     ActionStep(String),
+    #[error("{step}: expression error: {message}")]
+    Expression { step: String, message: String },
     #[error("{step} failed: {message}")]
     StepFailed { step: String, message: String },
     #[error("step shell: {0}")]
@@ -192,6 +213,11 @@ fn execute_job(
         path: workspace.clone(),
     };
 
+    let mut steps_outputs: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut persistent_env: HashMap<String, String> = HashMap::new();
+    let mut path_entries: Vec<String> = Vec::new();
+    let mut job_has_failed = false;
+
     for (index, step) in job.steps.iter().enumerate() {
         let number = index + 1;
         let label = step.label(number);
@@ -206,16 +232,77 @@ fn execute_job(
             continue;
         }
 
-        let shell = Shell::from_alias(step.shell.as_deref())?;
+        let mut env = step_env(&workspace, token, &persistent_env);
+
+        // Resolve the step's own env values (they may reference the base env,
+        // secrets, vars, and prior step outputs), then merge them into the env.
+        if let Some(step_env_map) = &step.env {
+            for (key, value) in step_env_map {
+                let ctx = expr_env(task, &env, &steps_outputs, token, &workspace, job_has_failed);
+                let resolved = interpolate_field(value, &ctx, &label)?;
+                env.insert(key.clone(), resolved);
+            }
+        }
+
+        let ctx = expr_env(task, &env, &steps_outputs, token, &workspace, job_has_failed);
+
+        if let Some(condition) = step.if_.as_deref() {
+            if !eval_if(condition, &ctx, &label)? {
+                stream.emit(&format!("Skipping step {label}"));
+                continue;
+            }
+        }
+
+        let run = interpolate_field(run, &ctx, &label)?;
+        let shell_alias = match step.shell.as_deref() {
+            Some(alias) => Some(interpolate_field(alias, &ctx, &label)?),
+            None => None,
+        };
+        let shell = Shell::from_alias(shell_alias.as_deref())?;
         let cwd = match &step.working_directory {
-            Some(dir) => workspace.join(dir),
+            Some(dir) => {
+                let dir = interpolate_field(dir, &ctx, &label)?;
+                workspace.join(dir)
+            }
             None => workspace.clone(),
         };
-        let script = shell::write_script(&workspace, number, shell, run)?;
-        let child = shell::spawn(shell, &script, &cwd, &workspace, token)?;
+
+        // Per-step state files, exposed as FORGEJO_* and GITHUB_* env vars.
+        let (env_file, output_file, path_file) = step_files(&workspace, number);
+        std::fs::create_dir_all(env_file.parent().expect("state dir"))?;
+        std::fs::write(&env_file, "")?;
+        std::fs::write(&output_file, "")?;
+        std::fs::write(&path_file, "")?;
+        let env_path = env_file.display().to_string();
+        let output_path = output_file.display().to_string();
+        let path_path = path_file.display().to_string();
+        for (key, value) in [
+            ("FORGEJO_ENV", &env_path),
+            ("GITHUB_ENV", &env_path),
+            ("FORGEJO_OUTPUT", &output_path),
+            ("GITHUB_OUTPUT", &output_path),
+            ("FORGEJO_PATH", &path_path),
+            ("GITHUB_PATH", &path_path),
+        ] {
+            env.insert(key.to_string(), value.clone());
+        }
+
+        apply_path(&mut env, &path_entries);
+
+        let script = shell::write_script(&workspace, number, shell, &run)?;
+        let child = shell::spawn(shell, &script, &cwd, &env)?;
 
         let status = stream_child(child, stream)?;
         if status.success() {
+            apply_step_state(
+                &env_file,
+                &output_file,
+                &path_file,
+                step.id.as_deref(),
+                &mut persistent_env,
+                &mut path_entries,
+                &mut steps_outputs,
+            );
             continue;
         }
 
@@ -224,6 +311,16 @@ fn execute_job(
             None => "terminated by signal".to_string(),
         };
         if step.continue_on_error == Some(true) {
+            job_has_failed = true;
+            apply_step_state(
+                &env_file,
+                &output_file,
+                &path_file,
+                step.id.as_deref(),
+                &mut persistent_env,
+                &mut path_entries,
+                &mut steps_outputs,
+            );
             stream.emit(&format!(
                 "[warning] {label} failed with exit code {code}; continuing (continue-on-error)"
             ));
@@ -235,6 +332,126 @@ fn execute_job(
         });
     }
     Ok(())
+}
+
+/// Build the base env for one step: `FORGEJO_WORKSPACE`, the job token, and
+/// every env value accumulated from earlier steps' `FORGEJO_ENV` files.
+fn step_env(
+    workspace: &Path,
+    token: Option<&str>,
+    persistent_env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert(
+        "FORGEJO_WORKSPACE".to_string(),
+        workspace.display().to_string(),
+    );
+    if let Some(token) = token {
+        env.insert("FORGEJO_TOKEN".to_string(), token.to_string());
+        env.insert("GITHUB_TOKEN".to_string(), token.to_string());
+    }
+    env.extend(persistent_env.clone());
+    env
+}
+
+/// Build the expression context for one step from the task and job state.
+fn expr_env<'a>(
+    task: &'a Task,
+    env: &'a HashMap<String, String>,
+    steps_outputs: &'a HashMap<String, HashMap<String, String>>,
+    token: Option<&'a str>,
+    workspace: &'a Path,
+    job_has_failed: bool,
+) -> ExprEnv<'a> {
+    ExprEnv {
+        env,
+        secrets: &task.secrets,
+        vars: &task.vars,
+        steps_outputs,
+        token,
+        workspace,
+        job_has_failed,
+    }
+}
+
+/// Interpolate one field value, mapping expression errors to `JobError`.
+fn interpolate_field(value: &str, ctx: &ExprEnv<'_>, step: &str) -> Result<String, JobError> {
+    expr::interpolate(value, ctx).map_err(|err| JobError::Expression {
+        step: step.to_string(),
+        message: err.to_string(),
+    })
+}
+
+/// Evaluate a step `if:` condition, mapping expression errors to `JobError`.
+fn eval_if(condition: &str, ctx: &ExprEnv<'_>, step: &str) -> Result<bool, JobError> {
+    expr::eval_bool(condition, ctx).map_err(|err| JobError::Expression {
+        step: step.to_string(),
+        message: err.to_string(),
+    })
+}
+
+/// The per-step state files under the workspace `.agent-env/` directory.
+fn step_files(workspace: &Path, number: usize) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = workspace.join(".agent-env");
+    (
+        dir.join(format!("step-{number}.env")),
+        dir.join(format!("step-{number}.output")),
+        dir.join(format!("step-{number}.path")),
+    )
+}
+
+/// Prepend accumulated PATH entries to the step's `PATH` (base `PATH` first).
+fn apply_path(env: &mut HashMap<String, String>, path_entries: &[String]) {
+    if path_entries.is_empty() {
+        return;
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut path = path_entries.join(sep);
+    if let Some(existing) = std::env::var_os("PATH") {
+        let existing = existing.to_string_lossy().into_owned();
+        if !existing.is_empty() {
+            path.push_str(sep);
+            path.push_str(&existing);
+        }
+    }
+    env.insert("PATH".to_string(), path);
+}
+
+/// Read the step's state files and fold them into the running job state.
+///
+/// `FORGEJO_ENV` entries extend the env for later steps; `FORGEJO_PATH`
+/// entries are prepended to later steps' `PATH`; `FORGEJO_OUTPUT` entries are
+/// stored under `steps_outputs[step_id]` when the step has an `id`.
+fn apply_step_state(
+    env_file: &Path,
+    output_file: &Path,
+    path_file: &Path,
+    step_id: Option<&str>,
+    persistent_env: &mut HashMap<String, String>,
+    path_entries: &mut Vec<String>,
+    steps_outputs: &mut HashMap<String, HashMap<String, String>>,
+) {
+    if let Ok(contents) = std::fs::read_to_string(env_file) {
+        for (key, value) in step_state::parse_env_output(&contents) {
+            persistent_env.insert(key, value);
+        }
+    }
+    if let Ok(contents) = std::fs::read_to_string(path_file) {
+        for dir in step_state::parse_path_file(&contents) {
+            path_entries.insert(0, dir);
+        }
+    }
+    if let Some(id) = step_id {
+        if let Ok(contents) = std::fs::read_to_string(output_file) {
+            let outputs = step_state::parse_env_output(&contents);
+            if !outputs.is_empty() {
+                steps_outputs
+                    .entry(id.to_string())
+                    .or_default()
+                    .extend(outputs);
+            }
+        }
+    }
 }
 
 /// Resolve the job token from the task `context` (`forgejo.token` /
@@ -455,6 +672,18 @@ mod tests {
 
     const TWO_RUN_STEPS: &str = "name: ci\njobs:\n  build:\n    steps:\n      - name: first\n        run: echo one\n      - name: second\n        run: echo two\n";
 
+    /// A unique temp directory for a test, isolated from parallel tests.
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "forgejo-runner-agent-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
     #[test]
     fn parses_one_job_with_two_run_steps() {
         let workflow = parse_workflow(TWO_RUN_STEPS).expect("parse");
@@ -506,5 +735,104 @@ mod tests {
     fn rejects_object_payload() {
         let payload = Some(serde_json::json!({"jobs": {}}));
         assert!(matches!(workflow_yaml(&payload), Err(JobError::Workflow(_))));
+    }
+
+    #[test]
+    fn parses_step_id_env_and_if() {
+        let yaml = "jobs:\n  build:\n    steps:\n      - id: setup\n        if: ${{ env.READY == 'true' }}\n        run: echo hi\n        env:\n          MODE: prod\n          COUNT: \"3\"\n";
+        let workflow = parse_workflow(yaml).expect("parse");
+        let job = single_job(&workflow).expect("one job");
+        let step = &job.steps[0];
+        assert_eq!(step.id.as_deref(), Some("setup"));
+        assert_eq!(step.if_.as_deref(), Some("${{ env.READY == 'true' }}"));
+        let env = step.env.as_ref().expect("env");
+        assert_eq!(env.get("MODE").map(String::as_str), Some("prod"));
+        assert_eq!(env.get("COUNT").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn applies_between_step_state_files() {
+        let dir = temp_dir("state");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let env_file = dir.join("step.env");
+        let output_file = dir.join("step.output");
+        let path_file = dir.join("step.path");
+        std::fs::write(&env_file, "FOO=bar\nMULTI<<EOF\nline1\nline2\nEOF\n").expect("write env");
+        std::fs::write(&output_file, "answer=42\n").expect("write output");
+        std::fs::write(&path_file, "/opt/bin\n/usr/local/bin\n").expect("write path");
+
+        let mut persistent_env = HashMap::new();
+        let mut path_entries = vec!["/base".to_string()];
+        let mut steps_outputs = HashMap::new();
+
+        apply_step_state(
+            &env_file,
+            &output_file,
+            &path_file,
+            Some("build"),
+            &mut persistent_env,
+            &mut path_entries,
+            &mut steps_outputs,
+        );
+
+        assert_eq!(persistent_env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(
+            persistent_env.get("MULTI").map(String::as_str),
+            Some("line1\nline2")
+        );
+        assert_eq!(path_entries, vec!["/usr/local/bin", "/opt/bin", "/base"]);
+        let outputs = steps_outputs.get("build").expect("outputs recorded");
+        assert_eq!(outputs.get("answer").map(String::as_str), Some("42"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_not_recorded_without_step_id() {
+        let dir = temp_dir("output");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let env_file = dir.join("step.env");
+        let output_file = dir.join("step.output");
+        let path_file = dir.join("step.path");
+        std::fs::write(&output_file, "answer=42\n").expect("write output");
+
+        let mut persistent_env = HashMap::new();
+        let mut path_entries = Vec::new();
+        let mut steps_outputs = HashMap::new();
+
+        apply_step_state(
+            &env_file,
+            &output_file,
+            &path_file,
+            None,
+            &mut persistent_env,
+            &mut path_entries,
+            &mut steps_outputs,
+        );
+
+        assert!(steps_outputs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_env_sets_workspace_and_token() {
+        let persistent = HashMap::new();
+        let env = step_env(Path::new("/ws"), Some("tok"), &persistent);
+        assert_eq!(
+            env.get("FORGEJO_WORKSPACE").map(String::as_str),
+            Some("/ws")
+        );
+        assert_eq!(env.get("FORGEJO_TOKEN").map(String::as_str), Some("tok"));
+        assert_eq!(env.get("GITHUB_TOKEN").map(String::as_str), Some("tok"));
+    }
+
+    #[test]
+    fn apply_path_prepends_entries_in_order() {
+        let mut env = HashMap::new();
+        apply_path(&mut env, &["/first".to_string(), "/second".to_string()]);
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let path = env.get("PATH").expect("PATH set");
+        assert!(path.starts_with(&format!("/first{sep}/second{sep}")));
     }
 }

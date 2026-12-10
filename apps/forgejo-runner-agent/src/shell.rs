@@ -17,10 +17,11 @@
 //! script file extension, its interpreter argv (with the script path in place
 //! of `{0}`), and any script decoration (PowerShell's
 //! `$ErrorActionPreference = 'stop'` and `$LASTEXITCODE` exit, `cmd`'s
-//! `@echo off`). Spawning sets the step working directory, injects
-//! `FORGEJO_WORKSPACE` and the job token, closes stdin, pipes stdout/stderr,
-//! and (on Unix) puts the child in its own process group so a future
-//! cancel/stop can target the whole step tree.
+//! `@echo off`). Spawning sets the step working directory, applies the
+//! caller-provided environment map (workspace, token, state files, and any
+//! step env), closes stdin, pipes stdout/stderr, and (on Unix) puts the child
+//! in its own process group so a future cancel/stop can target the whole step
+//! tree.
 //!
 //! # Requirements
 //!
@@ -44,6 +45,7 @@
 //! let _ = script; // `shell` is bash or sh on this host
 //! ```
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -197,28 +199,26 @@ pub fn write_script(
 
 /// Spawn the interpreter for `script`, returning the running child.
 ///
-/// The step runs in `cwd` (the workspace or the step `working-directory`),
-/// with `FORGEJO_WORKSPACE` set and `FORGEJO_TOKEN` / `GITHUB_TOKEN` set when
-/// `token` is present. Stdin is closed; stdout and stderr are piped for the
-/// caller to merge. On Unix the child is put in its own process group
+/// The step runs in `cwd` (the workspace or the step `working-directory`) with
+/// every entry of `env` set on the child; the parent environment is inherited
+/// for entries not in `env`. Stdin is closed; stdout and stderr are piped for
+/// the caller to merge. On Unix the child is put in its own process group
 /// (best-effort: a spawn failure retries without the group).
 pub fn spawn(
     shell: Shell,
     script: &Path,
     cwd: &Path,
-    workspace: &Path,
-    token: Option<&str>,
+    env: &HashMap<String, String>,
 ) -> Result<std::process::Child, ShellError> {
     let make_cmd = || {
         let mut cmd = Command::new(shell.program());
         cmd.args(shell.argv(script))
             .current_dir(cwd)
-            .env("FORGEJO_WORKSPACE", workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(token) = token {
-            cmd.env("FORGEJO_TOKEN", token).env("GITHUB_TOKEN", token);
+        for (key, value) in env {
+            cmd.env(key, value);
         }
         cmd
     };

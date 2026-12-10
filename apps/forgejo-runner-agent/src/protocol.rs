@@ -265,10 +265,9 @@ pub struct Task {
     pub context: Option<serde_json::Value>,
     #[serde(default)]
     pub secrets: HashMap<String, String>,
-    /// Non-secret job variables. Deserialized but not yet consumed: the
-    /// expression engine reads them in a later slice.
+    /// Non-secret job variables, available to the expression engine as the
+    /// `vars` context (never injected into the step env).
     #[serde(default)]
-    #[allow(dead_code)]
     pub vars: HashMap<String, String>,
 }
 

@@ -66,10 +66,12 @@
 
 mod config;
 mod credential;
+mod expr;
 mod job;
 mod mask;
 mod protocol;
 mod shell;
+mod step_state;
 mod store;
 
 use std::path::{Path, PathBuf};
