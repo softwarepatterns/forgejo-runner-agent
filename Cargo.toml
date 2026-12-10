@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["apps/forgejo-runner-agent"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.80"
