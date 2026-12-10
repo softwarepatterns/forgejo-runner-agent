@@ -25,7 +25,8 @@
 //!
 //! - **Expressions support a fixed subset.** `if:` and `${{ }}` in `run`,
 //!   `shell`, `working-directory`, and `env` are evaluated by the `expr`
-//!   module (contexts, `==`/`!=`, `&&`/`||`/`!`, status functions);
+//!   module (a context tree plus a function registry: paths, `==`/`!=`,
+//!   `&&`/`||`/`!`, status functions, and the registered pure functions);
 //!   unsupported constructs fail the step. `continue-on-error` as an
 //!   expression is not yet evaluated.
 //! - **`workflowPayload` is accepted in both server forms.** The YAML string is
@@ -95,7 +96,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 
 use crate::env_scopes::EnvScopes;
-use crate::expr::{self, ExprEnv};
+use crate::expr::{self, EvalCtx, FunctionRegistry, JobStatus, Value};
 use crate::mask::Masker;
 use crate::protocol::{ProtocolClient, ResultKind, Task};
 use crate::shell::{self, Shell, ShellError, StepProcess};
@@ -241,14 +242,25 @@ fn execute_job(
     // step. `begin_step` drops only the per-step layers.
     let mut scopes = EnvScopes::with_process_baseline();
     let mut steps_outputs: HashMap<String, HashMap<String, String>> = HashMap::new();
+    // The function registry is constant for the whole job; only the context
+    // tree (env and step outputs) changes per step.
+    let registry = FunctionRegistry::builtin();
 
     // Job-level env is evaluated before any step, with env = process baseline
     // and no step outputs.
     if let Some(job_env) = &job.env {
         let mut resolved = HashMap::new();
         let base = scopes.env_for_expr();
+        let root = expr_root(task, &base, &steps_outputs, token, &workspace);
+        let ctx = EvalCtx {
+            root: &root,
+            registry: &registry,
+            status: JobStatus {
+                failed: false,
+                cancelled: false,
+            },
+        };
         for (key, value) in job_env {
-            let ctx = expr_env(task, &base, &steps_outputs, token, &workspace, false);
             resolved.insert(key.clone(), interpolate_field(value, &ctx, "job env")?);
         }
         scopes.push_job_env(resolved);
@@ -290,7 +302,15 @@ fn execute_job(
             let mut resolved = HashMap::new();
             let mut ctx_env = scopes.env_for_expr();
             for (key, value) in step_env_map {
-                let ctx = expr_env(task, &ctx_env, &steps_outputs, token, &workspace, job_has_failed);
+                let root = expr_root(task, &ctx_env, &steps_outputs, token, &workspace);
+                let ctx = EvalCtx {
+                    root: &root,
+                    registry: &registry,
+                    status: JobStatus {
+                        failed: job_has_failed,
+                        cancelled: false,
+                    },
+                };
                 let resolved_value = interpolate_field(value, &ctx, &label)?;
                 resolved.insert(key.clone(), resolved_value.clone());
                 ctx_env.insert(key.clone(), resolved_value);
@@ -301,7 +321,15 @@ fn execute_job(
         // Materialize once: this map feeds `if`/`run`/`shell`/`working-directory`
         // interpolation and the spawned step env.
         let env = scopes.materialize();
-        let ctx = expr_env(task, &env, &steps_outputs, token, &workspace, job_has_failed);
+        let root = expr_root(task, &env, &steps_outputs, token, &workspace);
+        let ctx = EvalCtx {
+            root: &root,
+            registry: &registry,
+            status: JobStatus {
+                failed: job_has_failed,
+                cancelled: false,
+            },
+        };
 
         if let Some(condition) = step.if_.as_deref() {
             if !eval_if(condition, &ctx, &label)? {
@@ -410,28 +438,32 @@ fn pins_env(
     pins
 }
 
-/// Build the expression context for one step from the task and job state.
-fn expr_env<'a>(
-    task: &'a Task,
-    env: &'a HashMap<String, String>,
-    steps_outputs: &'a HashMap<String, HashMap<String, String>>,
-    token: Option<&'a str>,
-    workspace: &'a Path,
-    job_has_failed: bool,
-) -> ExprEnv<'a> {
-    ExprEnv {
+/// Build the context tree root for one evaluation from the task and job state.
+///
+/// `needs`/`matrix`/`inputs` are not yet present on the task, so they default
+/// to empty maps until the expression engine reads them.
+fn expr_root(
+    task: &Task,
+    env: &HashMap<String, String>,
+    steps_outputs: &HashMap<String, HashMap<String, String>>,
+    token: Option<&str>,
+    workspace: &Path,
+) -> Value {
+    expr::build_context(
         env,
-        secrets: &task.secrets,
-        vars: &task.vars,
+        &task.secrets,
+        &task.vars,
         steps_outputs,
         token,
         workspace,
-        job_has_failed,
-    }
+        None,
+        None,
+        None,
+    )
 }
 
 /// Interpolate one field value, mapping expression errors to `JobError`.
-fn interpolate_field(value: &str, ctx: &ExprEnv<'_>, step: &str) -> Result<String, JobError> {
+fn interpolate_field(value: &str, ctx: &EvalCtx<'_>, step: &str) -> Result<String, JobError> {
     expr::interpolate(value, ctx).map_err(|err| JobError::Expression {
         step: step.to_string(),
         message: err.to_string(),
@@ -439,7 +471,7 @@ fn interpolate_field(value: &str, ctx: &ExprEnv<'_>, step: &str) -> Result<Strin
 }
 
 /// Evaluate a step `if:` condition, mapping expression errors to `JobError`.
-fn eval_if(condition: &str, ctx: &ExprEnv<'_>, step: &str) -> Result<bool, JobError> {
+fn eval_if(condition: &str, ctx: &EvalCtx<'_>, step: &str) -> Result<bool, JobError> {
     expr::eval_bool(condition, ctx).map_err(|err| JobError::Expression {
         step: step.to_string(),
         message: err.to_string(),
