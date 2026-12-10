@@ -24,3 +24,14 @@ ctrlc = { version = "3", features = ["termination"] }
 toml = "0.8"
 sha2 = "0.10"
 thiserror = "2"
+# OS credential store for the `keychain` backend. keyring 3.x has no default
+# features: each OS needs its native store feature enabled on that OS only,
+# because each feature enables a per-OS optional dependency.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service"] }

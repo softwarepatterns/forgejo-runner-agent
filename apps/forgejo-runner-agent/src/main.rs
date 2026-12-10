@@ -23,9 +23,10 @@
 //! signal arrives.
 //!
 //! Exit codes are 0 (success, or a clean shutdown in `continuous`), 1 (generic
-//! failure), and 2 (usage, missing or invalid config, `keychain` requested
-//! while unimplemented, not authenticated, or no task available in `one-job`).
-//! Only `reveal-token` writes the token to stdout, and then nothing else.
+//! failure), and 2 (usage, missing or invalid config, `keychain` requested but
+//! the OS credential store failed, not authenticated, or no task available in
+//! `one-job`). Only `reveal-token` writes the token to stdout, and then nothing
+//! else.
 //!
 //! # Requirements
 //!
@@ -86,7 +87,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::credential::RegistrationCredential;
-use crate::store::{FileStore, RegistrationStore, StoreKind};
+use crate::store::{FileStore, KeychainStore, RegistrationStore, StoreError, StoreKind};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -214,13 +215,23 @@ fn load_config(path: Option<&Path>) -> Result<Config, CmdError> {
     config::load(path).map_err(|err| CmdError::usage(err.to_string()))
 }
 
-/// Resolve the configured store kind into a `FileStore`, failing on `keychain`.
-fn file_store_for(config: &Config) -> Result<FileStore, CmdError> {
+/// Resolve the configured store kind into a concrete credential store backend.
+fn store_for(config: &Config) -> Result<Box<dyn RegistrationStore>, CmdError> {
     match config.store_kind().map_err(|err| CmdError::usage(err.to_string()))? {
-        StoreKind::File => Ok(FileStore::new(config.data_dir().to_path_buf())),
-        StoreKind::Keychain => Err(CmdError::usage(
-            "keychain store is not implemented yet; set store = \"file\"",
-        )),
+        StoreKind::File => Ok(Box::new(FileStore::new(config.data_dir().to_path_buf()))),
+        StoreKind::Keychain => Ok(Box::new(KeychainStore::new())),
+    }
+}
+
+/// Map a credential-store error to a command error. A keychain (OS credential
+/// store) failure is a usage error (exit 2): the operator asked for `keychain`
+/// and it was unavailable, and there is no fallback to `file`. File and JSON
+/// errors remain generic failures.
+fn store_error(err: StoreError) -> CmdError {
+    if err.is_keychain() {
+        CmdError::usage(err.to_string())
+    } else {
+        CmdError::failure(err.to_string())
     }
 }
 
@@ -272,10 +283,10 @@ fn run_one_job(
         ));
     }
 
-    let file_store = file_store_for(&config)?;
+    let file_store = store_for(&config)?;
     let credential = file_store
         .load(&server)
-        .map_err(|err| CmdError::failure(err.to_string()))?
+        .map_err(store_error)?
         .ok_or_else(|| CmdError::usage("not authenticated"))?;
 
     let client = protocol::ProtocolClient::new(&server, credential.uuid, credential.token)
@@ -381,10 +392,10 @@ fn run_continuous(config_path: Option<&Path>) -> Result<(), CmdError> {
         ));
     }
 
-    let file_store = file_store_for(&config)?;
+    let file_store = store_for(&config)?;
     let credential = file_store
         .load(&server)
-        .map_err(|err| CmdError::failure(err.to_string()))?
+        .map_err(store_error)?
         .ok_or_else(|| CmdError::usage("not authenticated"))?;
 
     let client = protocol::ProtocolClient::new(&server, credential.uuid, credential.token)
@@ -433,39 +444,37 @@ fn run_bind(
     let kind: StoreKind = store.parse().map_err(|err: crate::store::InvalidStoreKind| {
         CmdError::usage(format!("invalid --store value: {err}"))
     })?;
-    if kind == StoreKind::Keychain {
-        return Err(CmdError::usage(
-            "keychain store is not implemented yet; use --store file",
-        ));
-    }
+    let store: Box<dyn RegistrationStore> = match kind {
+        StoreKind::File => Box::new(FileStore::new(config.data_dir().to_path_buf())),
+        StoreKind::Keychain => Box::new(KeychainStore::new()),
+    };
 
-    let file_store = FileStore::new(config.data_dir().to_path_buf());
     let credential = RegistrationCredential {
         uuid: uuid.to_string(),
         token: token.to_string(),
     };
-    file_store
+    store
         .save(server, &credential)
-        .map_err(|err| CmdError::failure(err.to_string()))
+        .map_err(store_error)
 }
 
 fn run_clear(config_path: Option<&Path>) -> Result<(), CmdError> {
     let config = load_config(config_path)?;
     let server = config.server().map_err(|err| CmdError::usage(err.to_string()))?;
-    let file_store = file_store_for(&config)?;
+    let file_store = store_for(&config)?;
     file_store
         .clear(&server)
         .map(|_removed| ())
-        .map_err(|err| CmdError::failure(err.to_string()))
+        .map_err(store_error)
 }
 
 fn run_status(config_path: Option<&Path>) -> Result<(), CmdError> {
     let config = load_config(config_path)?;
     let server = config.server().map_err(|err| CmdError::usage(err.to_string()))?;
-    let file_store = file_store_for(&config)?;
+    let file_store = store_for(&config)?;
     let present = file_store
         .is_present(&server)
-        .map_err(|err| CmdError::failure(err.to_string()))?;
+        .map_err(store_error)?;
 
     println!("server={server}");
     println!("store={}", file_store.kind().as_str());
@@ -479,11 +488,11 @@ fn run_status(config_path: Option<&Path>) -> Result<(), CmdError> {
 fn run_reveal_token(config_path: Option<&Path>) -> Result<(), CmdError> {
     let config = load_config(config_path)?;
     let server = config.server().map_err(|err| CmdError::usage(err.to_string()))?;
-    let file_store = file_store_for(&config)?;
+    let file_store = store_for(&config)?;
 
     match file_store
         .load(&server)
-        .map_err(|err| CmdError::failure(err.to_string()))?
+        .map_err(store_error)?
     {
         Some(credential) => {
             println!("{}", credential.token);

@@ -1,23 +1,26 @@
-//! Registration credential store: the `RegistrationStore` trait and the `file`
-//! backend.
+//! Registration credential store: the `RegistrationStore` trait and its `file`
+//! and `keychain` backends.
 //!
 //! # Purpose
 //!
 //! This module owns how the agent persists and retrieves the registration
 //! credential for a server. It is the only place that touches credential
-//! material on disk, and the only place that derives the per-server storage
-//! key.
+//! material on disk or in the OS credential store, and the only place that
+//! derives the per-server storage key.
 //!
 //! # Design
 //!
 //! `RegistrationStore` is the interface for all credential storage backends.
-//! `FileStore` is the one backend implemented today; it writes one JSON file
-//! per server under `<data_dir>/credentials/`, keyed by the SHA-256 hex digest
-//! of the normalized server URL (trailing slashes trimmed). Saves are atomic:
-//! the credential is written to a sibling temporary file (mode 0600 on Unix)
-//! and renamed over the destination, so a failed save leaves any prior
-//! credential intact. `keychain` is a valid `StoreKind` value but has no
-//! backend yet; callers MUST fail rather than silently fall back to `file`.
+//! `FileStore` writes one JSON file per server under
+//! `<data_dir>/credentials/`, keyed by the SHA-256 hex digest of the
+//! normalized server URL (trailing slashes trimmed). Saves are atomic: the
+//! credential is written to a sibling temporary file (mode 0600 on Unix) and
+//! renamed over the destination, so a failed save leaves any prior credential
+//! intact. `KeychainStore` stores the same JSON body in the OS credential
+//! store (macOS Keychain, Windows Credential Manager, or the Linux Secret
+//! Service) under service `forgejo-runner-agent` and account
+//! `registration:<sha256(normalized server URL)>`. A keychain failure is an
+//! error, never a silent fall back to `file`.
 //!
 //! # Requirements
 //!
@@ -28,6 +31,10 @@
 //! - The file MUST be mode 0600 on Unix after write.
 //! - `save` MUST NOT leave a partially written credential file behind.
 //! - The token MUST never be logged.
+//! - The keychain service MUST be `forgejo-runner-agent` and the account MUST
+//!   be `registration:` + the same SHA-256 hex digest used as the file key.
+//! - A keychain operation that cannot reach the OS credential store MUST fail
+//!   with `StoreError::Keyring`; callers MUST NOT fall back to `file`.
 //!
 //! # Examples
 //!
@@ -108,12 +115,23 @@ pub enum StoreError {
     Io(#[from] io::Error),
     #[error("credential JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("OS credential store error: {0}")]
+    Keyring(String),
+}
+
+impl StoreError {
+    /// Whether this error came from the OS credential store, so callers can
+    /// map it to a usage error (exit 2) rather than a generic failure.
+    pub fn is_keychain(&self) -> bool {
+        matches!(self, StoreError::Keyring(_))
+    }
 }
 
 /// Storage backend for the registration credential.
 ///
-/// `keychain` is specified but has no implementation in this slice; callers
-/// MUST fail with a clear error when it is selected.
+/// `keychain` stores the credential in the OS credential store and MUST fail
+/// with `StoreError::Keyring` when that store is unavailable; callers MUST NOT
+/// fall back to `file`.
 pub trait RegistrationStore {
     fn kind(&self) -> StoreKind;
 
@@ -214,6 +232,129 @@ fn set_owner_only(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The `keychain` backend: stores the registration credential in the OS
+/// credential store under service `forgejo-runner-agent`.
+///
+/// The account key is `registration:` plus the same SHA-256 hex digest of the
+/// normalized server URL that the file backend uses (without the `.json`
+/// suffix), so a server maps to exactly one keychain entry. The stored secret
+/// is the same JSON `{"uuid":"<uuid>","token":"<token>"}` the file backend
+/// writes. A failure to reach the credential store is `StoreError::Keyring`;
+/// there is no fallback to `file`.
+#[derive(Debug, Clone, Default)]
+pub struct KeychainStore;
+
+impl KeychainStore {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// The platform-backed implementation, using the `keyring` crate. Enabled only
+/// on the operating systems the product supports for `keychain` storage.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod keyring_backend {
+    use super::{
+        server_file_key, KeychainStore, RegistrationCredential, RegistrationStore, StoreError,
+        StoreKind,
+    };
+
+    /// The keyring service name shared by every entry this agent stores.
+    const SERVICE: &str = "forgejo-runner-agent";
+
+    /// The per-server keychain account key: `registration:` + the server file
+    /// key (the SHA-256 hex digest of the normalized URL).
+    fn account_key(server: &str) -> String {
+        format!("registration:{}", server_file_key(server))
+    }
+
+    fn keyring_error(err: keyring::Error) -> StoreError {
+        StoreError::Keyring(err.to_string())
+    }
+
+    fn entry(server: &str) -> Result<keyring::Entry, StoreError> {
+        keyring::Entry::new(SERVICE, &account_key(server)).map_err(keyring_error)
+    }
+
+    impl RegistrationStore for KeychainStore {
+        fn kind(&self) -> StoreKind {
+            StoreKind::Keychain
+        }
+
+        fn save(
+            &self,
+            server: &str,
+            credential: &RegistrationCredential,
+        ) -> Result<(), StoreError> {
+            let payload = serde_json::to_string(credential)?;
+            entry(server)?
+                .set_password(&payload)
+                .map_err(keyring_error)
+        }
+
+        fn load(&self, server: &str) -> Result<Option<RegistrationCredential>, StoreError> {
+            match entry(server)?.get_password() {
+                Ok(payload) => Ok(Some(serde_json::from_str(&payload)?)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(err) => Err(keyring_error(err)),
+            }
+        }
+
+        fn clear(&self, server: &str) -> Result<bool, StoreError> {
+            match entry(server)?.delete_credential() {
+                Ok(()) => Ok(true),
+                Err(keyring::Error::NoEntry) => Ok(false),
+                Err(err) => Err(keyring_error(err)),
+            }
+        }
+
+        fn is_present(&self, server: &str) -> Result<bool, StoreError> {
+            match entry(server)?.get_password() {
+                Ok(_) => Ok(true),
+                Err(keyring::Error::NoEntry) => Ok(false),
+                Err(err) => Err(keyring_error(err)),
+            }
+        }
+    }
+}
+
+/// On platforms without an OS credential store backend, `keychain` is
+/// unavailable: every operation fails with a clear error (no fallback).
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+impl RegistrationStore for KeychainStore {
+    fn kind(&self) -> StoreKind {
+        StoreKind::Keychain
+    }
+
+    fn save(
+        &self,
+        _server: &str,
+        _credential: &RegistrationCredential,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Keyring(
+            "keychain store is not supported on this platform".to_string(),
+        ))
+    }
+
+    fn load(&self, _server: &str) -> Result<Option<RegistrationCredential>, StoreError> {
+        Err(StoreError::Keyring(
+            "keychain store is not supported on this platform".to_string(),
+        ))
+    }
+
+    fn clear(&self, _server: &str) -> Result<bool, StoreError> {
+        Err(StoreError::Keyring(
+            "keychain store is not supported on this platform".to_string(),
+        ))
+    }
+
+    fn is_present(&self, _server: &str) -> Result<bool, StoreError> {
+        Err(StoreError::Keyring(
+            "keychain store is not supported on this platform".to_string(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +452,46 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
 
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn store_kind_keychain_parses() {
+        assert_eq!("keychain".parse::<StoreKind>(), Ok(StoreKind::Keychain));
+        assert_eq!(StoreKind::Keychain.as_str(), "keychain");
+    }
+
+    #[test]
+    fn keychain_store_new_does_not_panic() {
+        let store = KeychainStore::new();
+        assert_eq!(store.kind(), StoreKind::Keychain);
+    }
+
+    /// Save/load/clear round-trip through the real OS credential store. Skipped
+    /// unless `FORGEJO_RUNNER_AGENT_KEYCHAIN_TEST=1` is set, because it needs a
+    /// reachable credential store (Keychain, Secret Service, or Credential
+    /// Manager) that CI does not provide.
+    #[test]
+    fn keychain_save_load_clear_roundtrip_when_enabled() {
+        if std::env::var("FORGEJO_RUNNER_AGENT_KEYCHAIN_TEST").as_deref() != Ok("1") {
+            return;
+        }
+
+        let store = KeychainStore::new();
+        // A unique server URL keeps this test isolated from other entries and
+        // from stale state left by an interrupted earlier run.
+        let server = format!(
+            "https://keychain-test-{}.example.com",
+            std::process::id()
+        );
+        let credential = test_credential();
+
+        store.save(&server, &credential).expect("save");
+        assert!(store.is_present(&server).expect("present"));
+        assert_eq!(
+            store.load(&server).expect("load").expect("present"),
+            credential
+        );
+        assert!(store.clear(&server).expect("clear"));
+        assert_eq!(store.load(&server).expect("load after clear"), None);
     }
 }
