@@ -32,9 +32,11 @@
 //!   used directly when it contains `jobs:`; otherwise it is treated as
 //!   base64 (base64 cannot contain `:`), decoded, and then parsed. A JSON
 //!   object payload is an error.
-//! - **Between-step state is applied.** `FORGEJO_ENV` / `FORGEJO_OUTPUT` /
-//!   `FORGEJO_PATH` (and `GITHUB_*` aliases) are read after each step and
-//!   applied to later steps; job-level `env` is not yet read.
+//! - **Env is one scope stack, not ad-hoc maps.** The whole job shares an
+//!   [`EnvScopes`] stack: process baseline, job `env`, step `env`, file env,
+//!   and agent pins, flattened once per step. `FORGEJO_ENV`, `FORGEJO_OUTPUT`,
+//!   and `FORGEJO_PATH` (plus `GITHUB_*` aliases) are read after each step and
+//!   pushed into later steps' scopes.
 //! - **Secrets/vars are not injected wholesale.** `FORGEJO_WORKSPACE`, the job
 //!   token, and the step state files are set on each step; secrets and vars
 //!   are available only to expressions (and secrets only for masking), never
@@ -92,6 +94,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde::Deserialize;
 
+use crate::env_scopes::EnvScopes;
 use crate::expr::{self, ExprEnv};
 use crate::mask::Masker;
 use crate::protocol::{ProtocolClient, ResultKind, Task};
@@ -105,11 +108,13 @@ struct Workflow {
     jobs: HashMap<String, Job>,
 }
 
-/// One job: an ordered list of steps.
+/// One job: an ordered list of steps and an optional job-level `env` map.
 #[derive(Debug, Deserialize)]
 struct Job {
     #[serde(default)]
     steps: Vec<Step>,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
 }
 
 /// One workflow step. Only the fields this slice honors are declared; unknown
@@ -231,9 +236,24 @@ fn execute_job(
         path: workspace.clone(),
     };
 
+    // One env scope stack for the whole job: the process baseline, job env, and
+    // file env persist across steps; step env and agent pins are (re)built per
+    // step. `begin_step` drops only the per-step layers.
+    let mut scopes = EnvScopes::with_process_baseline();
     let mut steps_outputs: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let mut persistent_env: HashMap<String, String> = HashMap::new();
-    let mut path_entries: Vec<String> = Vec::new();
+
+    // Job-level env is evaluated before any step, with env = process baseline
+    // and no step outputs.
+    if let Some(job_env) = &job.env {
+        let mut resolved = HashMap::new();
+        let base = scopes.env_for_expr();
+        for (key, value) in job_env {
+            let ctx = expr_env(task, &base, &steps_outputs, token, &workspace, false);
+            resolved.insert(key.clone(), interpolate_field(value, &ctx, "job env")?);
+        }
+        scopes.push_job_env(resolved);
+    }
+
     let mut job_has_failed = false;
 
     for (index, step) in job.steps.iter().enumerate() {
@@ -250,18 +270,37 @@ fn execute_job(
             continue;
         }
 
-        let mut env = step_env(&workspace, token, &persistent_env);
+        // Start a fresh step scope: drop the previous step's env and pins.
+        scopes.begin_step();
+
+        // Per-step state file paths, exposed as FORGEJO_* / GITHUB_* pins.
+        let (env_file, output_file, path_file) = step_files(&workspace, number);
+        scopes.push_agent_pins(pins_env(
+            &workspace,
+            token,
+            &env_file,
+            &output_file,
+            &path_file,
+        ));
 
         // Resolve the step's own env values (they may reference the base env,
-        // secrets, vars, and prior step outputs), then merge them into the env.
+        // secrets, vars, prior step outputs, and earlier step-env keys), then
+        // push them as one step layer below the agent pins.
         if let Some(step_env_map) = &step.env {
+            let mut resolved = HashMap::new();
+            let mut ctx_env = scopes.env_for_expr();
             for (key, value) in step_env_map {
-                let ctx = expr_env(task, &env, &steps_outputs, token, &workspace, job_has_failed);
-                let resolved = interpolate_field(value, &ctx, &label)?;
-                env.insert(key.clone(), resolved);
+                let ctx = expr_env(task, &ctx_env, &steps_outputs, token, &workspace, job_has_failed);
+                let resolved_value = interpolate_field(value, &ctx, &label)?;
+                resolved.insert(key.clone(), resolved_value.clone());
+                ctx_env.insert(key.clone(), resolved_value);
             }
+            scopes.push_step_env(resolved);
         }
 
+        // Materialize once: this map feeds `if`/`run`/`shell`/`working-directory`
+        // interpolation and the spawned step env.
+        let env = scopes.materialize();
         let ctx = expr_env(task, &env, &steps_outputs, token, &workspace, job_has_failed);
 
         if let Some(condition) = step.if_.as_deref() {
@@ -285,27 +324,11 @@ fn execute_job(
             None => workspace.clone(),
         };
 
-        // Per-step state files, exposed as FORGEJO_* and GITHUB_* env vars.
-        let (env_file, output_file, path_file) = step_files(&workspace, number);
+        // Create the state files just before the shell runs.
         std::fs::create_dir_all(env_file.parent().expect("state dir"))?;
         std::fs::write(&env_file, "")?;
         std::fs::write(&output_file, "")?;
         std::fs::write(&path_file, "")?;
-        let env_path = env_file.display().to_string();
-        let output_path = output_file.display().to_string();
-        let path_path = path_file.display().to_string();
-        for (key, value) in [
-            ("FORGEJO_ENV", &env_path),
-            ("GITHUB_ENV", &env_path),
-            ("FORGEJO_OUTPUT", &output_path),
-            ("GITHUB_OUTPUT", &output_path),
-            ("FORGEJO_PATH", &path_path),
-            ("GITHUB_PATH", &path_path),
-        ] {
-            env.insert(key.to_string(), value.clone());
-        }
-
-        apply_path(&mut env, &path_entries);
 
         let script = shell::write_script(&workspace, number, shell, &run)?;
         let child = shell::spawn(shell, &script, &cwd, &env)?;
@@ -317,8 +340,7 @@ fn execute_job(
                 &output_file,
                 &path_file,
                 step.id.as_deref(),
-                &mut persistent_env,
-                &mut path_entries,
+                &mut scopes,
                 &mut steps_outputs,
             );
             continue;
@@ -335,8 +357,7 @@ fn execute_job(
                 &output_file,
                 &path_file,
                 step.id.as_deref(),
-                &mut persistent_env,
-                &mut path_entries,
+                &mut scopes,
                 &mut steps_outputs,
             );
             stream.emit(&format!(
@@ -352,24 +373,41 @@ fn execute_job(
     Ok(())
 }
 
-/// Build the base env for one step: `FORGEJO_WORKSPACE`, the job token, and
-/// every env value accumulated from earlier steps' `FORGEJO_ENV` files.
-fn step_env(
+/// Build the agent-pins map for one step: `FORGEJO_WORKSPACE`, the job token,
+/// and this step's `FORGEJO_*` / `GITHUB_*` state file paths.
+///
+/// These are the highest env layer: they override step env on key conflict.
+fn pins_env(
     workspace: &Path,
     token: Option<&str>,
-    persistent_env: &HashMap<String, String>,
+    env_file: &Path,
+    output_file: &Path,
+    path_file: &Path,
 ) -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    env.insert(
+    let env_path = env_file.display().to_string();
+    let output_path = output_file.display().to_string();
+    let path_path = path_file.display().to_string();
+
+    let mut pins = HashMap::new();
+    pins.insert(
         "FORGEJO_WORKSPACE".to_string(),
         workspace.display().to_string(),
     );
     if let Some(token) = token {
-        env.insert("FORGEJO_TOKEN".to_string(), token.to_string());
-        env.insert("GITHUB_TOKEN".to_string(), token.to_string());
+        pins.insert("FORGEJO_TOKEN".to_string(), token.to_string());
+        pins.insert("GITHUB_TOKEN".to_string(), token.to_string());
     }
-    env.extend(persistent_env.clone());
-    env
+    for (key, value) in [
+        ("FORGEJO_ENV", env_path.as_str()),
+        ("GITHUB_ENV", env_path.as_str()),
+        ("FORGEJO_OUTPUT", output_path.as_str()),
+        ("GITHUB_OUTPUT", output_path.as_str()),
+        ("FORGEJO_PATH", path_path.as_str()),
+        ("GITHUB_PATH", path_path.as_str()),
+    ] {
+        pins.insert(key.to_string(), value.to_string());
+    }
+    pins
 }
 
 /// Build the expression context for one step from the task and job state.
@@ -418,46 +456,31 @@ fn step_files(workspace: &Path, number: usize) -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-/// Prepend accumulated PATH entries to the step's `PATH` (base `PATH` first).
-fn apply_path(env: &mut HashMap<String, String>, path_entries: &[String]) {
-    if path_entries.is_empty() {
-        return;
-    }
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let mut path = path_entries.join(sep);
-    if let Some(existing) = std::env::var_os("PATH") {
-        let existing = existing.to_string_lossy().into_owned();
-        if !existing.is_empty() {
-            path.push_str(sep);
-            path.push_str(&existing);
-        }
-    }
-    env.insert("PATH".to_string(), path);
-}
-
 /// Read the step's state files and fold them into the running job state.
 ///
-/// `FORGEJO_ENV` entries extend the env for later steps; `FORGEJO_PATH`
-/// entries are prepended to later steps' `PATH`; `FORGEJO_OUTPUT` entries are
-/// stored under `steps_outputs[step_id]` when the step has an `id`.
+/// `FORGEJO_ENV` entries merge into the file-env scope for later steps;
+/// `FORGEJO_PATH` entries are prepended to later steps' `PATH`; `FORGEJO_OUTPUT`
+/// entries are stored under `steps_outputs[step_id]` when the step has an `id`.
 fn apply_step_state(
     env_file: &Path,
     output_file: &Path,
     path_file: &Path,
     step_id: Option<&str>,
-    persistent_env: &mut HashMap<String, String>,
-    path_entries: &mut Vec<String>,
+    scopes: &mut EnvScopes,
     steps_outputs: &mut HashMap<String, HashMap<String, String>>,
 ) {
     if let Ok(contents) = std::fs::read_to_string(env_file) {
-        for (key, value) in step_state::parse_env_output(&contents) {
-            persistent_env.insert(key, value);
+        let entries = step_state::parse_env_output(&contents);
+        if !entries.is_empty() {
+            scopes.push_file_env(entries.into_iter().collect());
         }
     }
     if let Ok(contents) = std::fs::read_to_string(path_file) {
-        for dir in step_state::parse_path_file(&contents) {
-            path_entries.insert(0, dir);
-        }
+        scopes.push_path_prepends(
+            step_state::parse_path_file(&contents)
+                .into_iter()
+                .map(PathBuf::from),
+        );
     }
     if let Some(id) = step_id {
         if let Ok(contents) = std::fs::read_to_string(output_file) {
@@ -799,6 +822,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_job_level_env() {
+        let yaml = "jobs:\n  build:\n    env:\n      MODE: prod\n      COUNT: \"3\"\n    steps:\n      - run: echo hi\n";
+        let workflow = parse_workflow(yaml).expect("parse");
+        let job = single_job(&workflow).expect("one job");
+        let env = job.env.as_ref().expect("job env");
+        assert_eq!(env.get("MODE").map(String::as_str), Some("prod"));
+        assert_eq!(env.get("COUNT").map(String::as_str), Some("3"));
+    }
+
+    #[test]
     fn applies_between_step_state_files() {
         let dir = temp_dir("state");
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -809,8 +842,9 @@ mod tests {
         std::fs::write(&output_file, "answer=42\n").expect("write output");
         std::fs::write(&path_file, "/opt/bin\n/usr/local/bin\n").expect("write path");
 
-        let mut persistent_env = HashMap::new();
-        let mut path_entries = vec!["/base".to_string()];
+        let mut scopes = EnvScopes::new();
+        // A pre-existing path entry, as earlier steps would have pushed.
+        scopes.push_path_prepends([PathBuf::from("/base")]);
         let mut steps_outputs = HashMap::new();
 
         apply_step_state(
@@ -818,17 +852,21 @@ mod tests {
             &output_file,
             &path_file,
             Some("build"),
-            &mut persistent_env,
-            &mut path_entries,
+            &mut scopes,
             &mut steps_outputs,
         );
 
-        assert_eq!(persistent_env.get("FOO").map(String::as_str), Some("bar"));
+        let env = scopes.materialize();
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(
-            persistent_env.get("MULTI").map(String::as_str),
+            env.get("MULTI").map(String::as_str),
             Some("line1\nline2")
         );
-        assert_eq!(path_entries, vec!["/usr/local/bin", "/opt/bin", "/base"]);
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(format!("/usr/local/bin{sep}/opt/bin{sep}/base").as_str())
+        );
         let outputs = steps_outputs.get("build").expect("outputs recorded");
         assert_eq!(outputs.get("answer").map(String::as_str), Some("42"));
 
@@ -844,8 +882,7 @@ mod tests {
         let path_file = dir.join("step.path");
         std::fs::write(&output_file, "answer=42\n").expect("write output");
 
-        let mut persistent_env = HashMap::new();
-        let mut path_entries = Vec::new();
+        let mut scopes = EnvScopes::new();
         let mut steps_outputs = HashMap::new();
 
         apply_step_state(
@@ -853,8 +890,7 @@ mod tests {
             &output_file,
             &path_file,
             None,
-            &mut persistent_env,
-            &mut path_entries,
+            &mut scopes,
             &mut steps_outputs,
         );
 
@@ -864,24 +900,34 @@ mod tests {
     }
 
     #[test]
-    fn step_env_sets_workspace_and_token() {
-        let persistent = HashMap::new();
-        let env = step_env(Path::new("/ws"), Some("tok"), &persistent);
+    fn pins_env_sets_workspace_token_and_state_files() {
+        let dir = temp_dir("pins");
+        let env_file = dir.join("step.env");
+        let output_file = dir.join("step.output");
+        let path_file = dir.join("step.path");
+        let env_path = env_file.display().to_string();
+        let output_path = output_file.display().to_string();
+        let path_path = path_file.display().to_string();
+
+        let pins = pins_env(Path::new("/ws"), Some("tok"), &env_file, &output_file, &path_file);
         assert_eq!(
-            env.get("FORGEJO_WORKSPACE").map(String::as_str),
+            pins.get("FORGEJO_WORKSPACE").map(String::as_str),
             Some("/ws")
         );
-        assert_eq!(env.get("FORGEJO_TOKEN").map(String::as_str), Some("tok"));
-        assert_eq!(env.get("GITHUB_TOKEN").map(String::as_str), Some("tok"));
-    }
-
-    #[test]
-    fn apply_path_prepends_entries_in_order() {
-        let mut env = HashMap::new();
-        apply_path(&mut env, &["/first".to_string(), "/second".to_string()]);
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let path = env.get("PATH").expect("PATH set");
-        assert!(path.starts_with(&format!("/first{sep}/second{sep}")));
+        assert_eq!(pins.get("FORGEJO_TOKEN").map(String::as_str), Some("tok"));
+        assert_eq!(pins.get("GITHUB_TOKEN").map(String::as_str), Some("tok"));
+        assert_eq!(pins.get("FORGEJO_ENV").map(String::as_str), Some(env_path.as_str()));
+        assert_eq!(pins.get("GITHUB_ENV").map(String::as_str), Some(env_path.as_str()));
+        assert_eq!(
+            pins.get("FORGEJO_OUTPUT").map(String::as_str),
+            Some(output_path.as_str())
+        );
+        assert_eq!(
+            pins.get("GITHUB_OUTPUT").map(String::as_str),
+            Some(output_path.as_str())
+        );
+        assert_eq!(pins.get("FORGEJO_PATH").map(String::as_str), Some(path_path.as_str()));
+        assert_eq!(pins.get("GITHUB_PATH").map(String::as_str), Some(path_path.as_str()));
     }
 
     #[test]

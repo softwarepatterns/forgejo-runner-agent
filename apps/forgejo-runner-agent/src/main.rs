@@ -74,6 +74,7 @@
 
 mod config;
 mod credential;
+mod env_scopes;
 mod expr;
 mod job;
 mod mask;
