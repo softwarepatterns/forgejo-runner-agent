@@ -19,14 +19,16 @@ VM, macOS laptop or VM) and every release of that binary.
 
 ## Mental Model
 
-- **`forgejo-runner-agent`** — this product’s binary (not upstream
-  `forgejo-runner`). One foreground program; modes **one-job** (default) and
-  **continuous** (see process model).
+- **`forgejo-runner-agent`** — this product’s binary. Not upstream
+  `forgejo-runner`. One foreground program with modes **one-job** (default: at
+  most one job then exit) and **continuous** (poll until shutdown signal).
 - **Agent** — the process on a trusted machine or VM that declares labels,
   claims jobs, and runs steps on that OS. It does not virtualize or sandbox
   jobs.
 - **Trusted host** — the machine or VM where the agent is installed. That host
   is the security boundary for every job the agent runs.
+- **Install** — one placement of the agent on one host (data directory, config,
+  labels, registration credential).
 - **Capability** — a property a job may require (for example `windows`, `amd64`,
   `signing`).
 - **Label** — the Forgejo Actions name the agent declares for a capability and a
@@ -46,11 +48,13 @@ VM, macOS laptop or VM) and every release of that binary.
 - **Registration credential** — runner `uuid` and `token` from Forgejo
   registration; the agent’s only Forgejo auth for the runner protocol (not a
   user PAT or OS login).
-- **Job token (`FORGEJO_TOKEN`)** — automatic token Forgejo places on the
-  **task** when the job is assigned; the agent injects it into step env. Not
-  runner login and not an install-time secret.
-- **Actions secrets / variables** — job maps delivered on the task from Forgejo;
-  secrets are auto-masked in logs (see secrets-and-variables specification).
+- **Task** — runner-protocol payload for one job attempt (workflow for this job,
+  context, secrets, variables, needs outputs, job token).
+- **Job token (`FORGEJO_TOKEN`)** — automatic token on the task when the job is
+  assigned; injected into step env; not runner login and not install-time
+  material.
+- **Actions secrets / variables** — maps on the task from Forgejo (`secrets`,
+  `vars`); secret values are masked in logs.
 
 ## Requirements
 
@@ -64,16 +68,17 @@ change labels to force a match.
 
 **Trusted host, no job isolation.** The agent MUST run as a process on the
 installed machine or VM OS. It NEVER provides a sandbox, container backend, or
-LXC backend for jobs. Callers who need isolation between jobs MUST use separate
-machines or VMs (separate installs), not features of this agent.
+LXC backend for jobs. Isolation between jobs requires separate hosts or
+installs—not features of this agent.
 
-**Distinct binary name.** The product binary is `forgejo-runner-agent`. It MUST
+**Binary identity.** The product binary MUST be `forgejo-runner-agent` and MUST
 NOT be named or packaged as upstream `forgejo-runner`.
 
-**Foreground process.** The agent runs as a foreground program (one-job or
-continuous). Stop is an OS signal (for example Ctrl-C / SIGTERM). Local logs are
-stdout/stderr; job logs also go to Forgejo. Details: process model
-specification.
+**Foreground process.** The agent MUST run as a foreground program (one-job or
+continuous). Stop MUST be an OS signal (for example SIGINT / SIGTERM). Local
+logs MUST be stdout/stderr; job logs MUST also go to Forgejo over the runner
+protocol. The product MUST NOT require a second local process or local RPC to
+run jobs, log, or stop.
 
 **Run steps only.** The agent MUST execute `run:` steps. It MUST NOT execute
 `uses:` action steps.

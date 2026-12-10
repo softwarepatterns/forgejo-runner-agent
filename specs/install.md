@@ -28,7 +28,7 @@ macOS laptops or VMs where this product’s packages or images are used.
   registration and inspection on the server use the **Forgejo API** or UI.
 - **Process parent** — cloud-init, container entrypoint, interactive shell, or
   OS unit that **execs** the agent in one-job or continuous mode as the main
-  process (not a local control RPC).
+  process.
 
 ## Requirements
 
@@ -49,19 +49,15 @@ HTTP APIs or UI.
 be supplied at install or explicit bind—NEVER baked into the published release
 as the live uuid/token.
 
-**Start the binary.** Parents MUST start `forgejo-runner-agent` in the chosen
-mode as the foreground main process. one-job MUST exit when done (oneshot).
-continuous MUST run under a long-running unit that stops the process with
-SIGTERM or the platform equivalent.
+**Start the binary.** Process parents MUST exec `forgejo-runner-agent` in the
+chosen mode as the foreground main process.
 
-**Supervisor pairing.**
-
-- one-job: oneshot or run-once entrypoints; MUST NOT restart in a loop that
-  repeatedly claims jobs without an explicit re-invoke.
-- continuous: long-running unit or LaunchAgent/Scheduled Task MAY restart on
-  failure; stop MUST deliver a termination signal to the agent process.
-- Linux containers: PID 1 MUST reap children and forward stop signals to the
-  agent when the agent is the supervised workload.
+- one-job: oneshot or run-once; MUST exit when done; MUST NOT restart in a loop
+  that repeatedly claims jobs without an explicit re-invoke.
+- continuous: long-running unit or LaunchAgent/Scheduled Task; stop MUST deliver
+  SIGTERM or platform equivalent; MAY restart on failure.
+- Linux containers: when the agent is the supervised workload, PID 1 MUST reap
+  children and forward stop signals to the agent.
 - macOS/Windows laptop continuous: user-session start so signing material in
   that session remains reachable.
 

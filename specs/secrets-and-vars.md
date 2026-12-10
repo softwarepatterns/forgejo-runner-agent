@@ -28,9 +28,9 @@ end-of-job release of in-memory job material.
   for this job; delivered on the task as `vars`. Workflow access:
   `${{ vars.NAME }}`.
 - **Job token** — automatic `FORGEJO_TOKEN` / `forgejo.token` on the task; not a
-  settings secret, but a secret **value** for masking; must not be stored as
-  install registration material (see authentication specification).
-- **Registration credential** — runner uuid/token; durable install auth only;
+  settings secret; treated as a secret **value** for masking; not durable install
+  registration material.
+- **Registration credential** — runner uuid/token for runner-protocol auth only;
   never merged into the job `secrets` map or step `FORGEJO_TOKEN`.
 - **Mask set** — secret strings the agent must redact in logs for this job (at
   least every value from the task `secrets` map and the job token when present).
@@ -81,12 +81,9 @@ entry, or via other secret injection into steps.
 `secrets` maps, or unmasked secret values to local logs.
 
 **Workspace files.** Files a step writes under the workspace MAY contain secrets
-if the workflow wrote them. The agent does not encrypt workspace files. Workspace
-cleanup policy (when defined) MUST assume prior jobs may have left sensitive
-files on a host that retains disk across jobs.
-
-**Trust boundary.** Secrets protection assumes a trusted host and trusted
-workflow authors for that runner scope. The agent does not isolate secrets
+if the workflow wrote them. The agent does not encrypt workspace files. On a host
+that retains disk across jobs, prior jobs MAY leave sensitive files; cleanup
+policy (when defined) MUST account for that. The agent does not isolate secrets
 between jobs beyond process boundaries and log masking on a shared OS user.
 
 ## Consequences

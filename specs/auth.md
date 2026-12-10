@@ -54,15 +54,13 @@ FetchTask task
 
 ## Requirements
 
-**Runner auth only for the protocol.** WHEN the process speaks the runner
-protocol to server S, it MUST authenticate only with the stored registration
-credential for S. It MUST NEVER use a Forgejo user PAT, password, or OS
-credentials as runner-protocol auth.
-
-**Not user auth.** The product MUST NOT require a Forgejo user login, password
-grant, or PAT to run one-job or continuous polling. User credentials MAY be used
-out-of-band to create the runner in Forgejo; the agent only needs the issued
-runner uuid and token afterward.
+**Runner protocol auth.** WHEN the process speaks the runner protocol to server
+S, it MUST authenticate only with the stored registration credential for S. It
+MUST NEVER use a Forgejo user PAT, password, or OS credentials as
+runner-protocol auth. The product MUST NOT require a Forgejo user login to run
+one-job or continuous polling. Creating the runner in Forgejo (UI or API under a
+user allowed to register runners) is out-of-band; the agent binds the issued
+uuid and token and uses only that for the job loop.
 
 **OS account is not Forgejo auth.** WHICH OS user runs the process MUST NOT
 select, replace, or imply Forgejo runner identity. Runner identity comes only
@@ -74,41 +72,30 @@ uuid/token pair.
 
 **Job token from task only.** WHEN constructing run step environment, the agent
 MUST set `FORGEJO_TOKEN` from the assigned task’s automatic job token (when
-present). It MUST NEVER use the registration token as `FORGEJO_TOKEN`. It MUST
+present). It MUST NEVER use the registration token as `FORGEJO_TOKEN`, and MUST
 NEVER require configuring `FORGEJO_TOKEN` at install for normal job API access.
 
-**No environment secret intake.** The product MUST NEVER read registration
-tokens or job tokens from process environment variables for intake or as the
-stored registration credential. Intake of the registration credential MUST be
-flags and/or TTY no-echo only.
+**No environment secret or server intake.** The product MUST NEVER read
+registration tokens or job tokens from process environment variables for intake
+or as the stored registration credential. Intake of the registration credential
+MUST be flags and/or TTY no-echo only. The product MUST NEVER select server S
+from a product-defined environment variable; S comes only from install
+configuration or explicit command flags.
 
-**No environment server selection.** The product MUST NEVER select the Forgejo
-server from a product-defined environment variable. Server S is established only
-by install configuration or explicit command flags.
-
-**Stores.** Support `file` and `keychain` for the registration credential.
-Default `--store` SHALL be `file`. WHEN `--store keychain` is requested and
-unavailable, fail—NEVER silent fallback to `file`.
+**Stores.** Support `file` and `keychain` for the registration credential on
+Linux, Windows, and macOS (keychain backend differs by OS). Default `--store`
+SHALL be `file`. WHEN `--store keychain` is requested and unavailable, fail—
+NEVER silent fallback to `file`.
 
 **One registration credential per server per install.** WHEN saved for S,
 exactly one active registration credential SHALL remain for S. Failed save MUST
-leave the prior credential intact.
-
-**Registration credential shape.** Stored material MUST include `uuid` and
-`token`. MUST NOT be a bare token without uuid. Status and logs MUST NEVER print
-the token; only an explicit reveal command may write it to stdout.
-
-**Registration lifecycle outside the poll loop.** Creating or viewing runners on
-the server is done with Forgejo’s UI or API under a user who is allowed to
-register runners. The agent persists the resulting registration credential
-locally after bind. The agent’s job loop does not use user API auth.
+leave the prior credential intact. Stored material MUST include `uuid` and
+`token` (not a bare token without uuid).
 
 **Clear and status.** Clear for S removes the stored registration credential for
 S. Status reports server, store kind, and whether a registration credential is
-present—without printing secrets and without reporting Forgejo user login state.
-
-**Cross-OS parity.** File and keychain semantics for the registration credential
-hold on Linux, Windows, and macOS; only the keychain backend differs.
+present—without printing the token or other secrets. Only an explicit reveal
+command may write the registration token to stdout.
 
 ## Consequences
 

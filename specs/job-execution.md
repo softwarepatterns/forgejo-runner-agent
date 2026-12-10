@@ -28,17 +28,17 @@ Every job the agent claims and executes.
 - **Step command files** — `FORGEJO_ENV`, `FORGEJO_OUTPUT`, `FORGEJO_PATH` for
   the current step; the agent reads them after the shell exits.
 - **Process tree** — each step’s shell in its own process group (Unix) or
-  Windows Job Object so stop and cancel target that tree. This is process
-  control, not multi-tenant job isolation.
-
-Expression evaluation for step fields is owned by the expressions specification.
+  Windows Job Object so stop and cancel target that tree (process control, not
+  multi-tenant job isolation).
+- **Interpolation** — evaluating `${{ }}` expressions in run-step fields before
+  the shell starts.
 
 ## Requirements
 
 **Poll and claim loop.** The process MUST declare its labels and poll for tasks
-per the selected mode (one-job or continuous; see process model). WHEN a task is
-assigned, it MUST execute that job and report results before further poll
-behavior required by the mode.
+per the selected mode (one-job or continuous). WHEN a task is assigned, it MUST
+execute that job and report results before further poll behavior required by the
+mode.
 
 **Capacity one.** WHILE one job is running, the process MUST NOT claim another
 task for that install.
@@ -70,17 +70,16 @@ Actions compatibility requires that alias). The agent MUST NOT treat
 install-time registration credentials as `FORGEJO_TOKEN`.
 
 **Logs and status.** WHILE a step runs, the agent MUST stream log lines to
-Forgejo and to local stdio with secret masking per the secrets-and-variables
-specification. It MUST report step start, step completion, and the final job
-result over the runner protocol.
+Forgejo and to local stdio, masking secret values from the task (secrets map and
+job token). It MUST report step start, step completion, and the final job result
+over the runner protocol.
 
 **Step stop.** WHEN a step is cancelled or times out, the agent MUST stop that
 step’s process tree (process group or Job Object), not only the root shell PID.
 
 **Host OS account.** The process MAY run as a dedicated OS user or as an
 interactive user when host-local material (for example signing keys in a user
-session) requires it. That OS account is not Forgejo runner authentication
-(see authentication specification).
+session) requires it. That OS account is not Forgejo runner authentication.
 
 ## Consequences
 

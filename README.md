@@ -17,7 +17,7 @@ on a shared multi-tenant host.
 
 One Rust binary, **`forgejo-runner-agent`**, is built per target OS and
 architecture. It runs in the **foreground** on that machine or VM: no job
-container or LXC backend, no local control daemon.
+container or LXC backend.
 
 **Modes** (corresponding to upstream `forgejo-runner one-job` / `daemon`):
 

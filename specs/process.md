@@ -9,9 +9,8 @@ shutdown on OS signals.
 ## Why
 
 The agent is started by an operator, cloud-init, or an OS unit as the main
-process. Local logs and stop must work without a second local daemon or local
-control RPC. Forgejo still receives step logs and job results over the runner
-protocol.
+process. Local logs and stop must work on that process alone. Forgejo still
+receives step logs and job results over the runner protocol.
 
 ## Where
 
@@ -33,23 +32,23 @@ jobs.
 - **Forgejo job log** — step log lines and job/step status via the runner
   protocol (`UpdateLog` / `UpdateTask`).
 - **Signal shutdown** — SIGINT (Ctrl-C), SIGTERM, and equivalent Windows stop
-  from a process parent: orderly exit, not a separate local stop RPC.
+  from a process parent: orderly exit of this process.
+- **Process parent** — cloud-init, container entrypoint, interactive shell, or
+  OS unit that execs the agent as the main process.
 
-Upstream commands (external reference): `forgejo-runner one-job`,
-`forgejo-runner daemon`; one-job supports `--wait` and `--handle`. This
-product’s modes follow that split; the binary name remains
+Upstream `forgejo-runner` commands `one-job` and `daemon` (with `one-job --wait`
+/ `--handle`) correspond to these modes; this product’s binary remains
 `forgejo-runner-agent`.
 
 ## Requirements
 
-**Foreground only.** Job polling and execution MUST run in the foreground
-process the operator or supervisor started. The product MUST NOT require a
-background local control daemon or local IPC client to run jobs, write local
-logs, or stop.
+**Single foreground process.** Job polling, execution, local logs, and stop MUST
+run in the one process the operator or process parent started. The product MUST
+NOT require another local process, daemon, or RPC to run jobs, write logs, or
+stop.
 
 **one-job default.** WHEN the operator starts the agent without selecting
-continuous mode, the process MUST use **one-job** semantics: at most one job,
-then exit.
+continuous mode, the process MUST use **one-job**: at most one job, then exit.
 
 **one-job empty queue.** WHEN one-job runs without wait and no task is
 assigned, the process MUST exit without claiming a job. Exit status MUST differ
@@ -60,35 +59,30 @@ is assigned, a wait timeout fires (if configured), or a shutdown signal is
 received.
 
 **continuous.** WHEN continuous mode is selected, the process MUST keep
-polling and running jobs (capacity one) until a shutdown signal is received.
+polling and running jobs until a shutdown signal is received.
 
 **Capacity one in both modes.** Neither mode may run two jobs at once for the
 same install.
 
-**Local logs.** Agent diagnostics and run-step output the process prints MUST
-go to stdout and/or stderr of the foreground process. Secret values MUST be
-masked on local logs the same way they are masked toward Forgejo when the agent
-knows them from the task.
+**Local logs.** Agent diagnostics and run-step output MUST go to stdout and/or
+stderr. Secret values known from the task MUST be masked on local logs the same
+way they are masked in logs sent to Forgejo.
 
 **Forgejo logs.** WHILE a job runs, the agent MUST stream step logs and report
 step/job results to Forgejo over the runner protocol, independent of local
 stdio.
 
 **Shutdown signals.** ON SIGINT, SIGTERM, or the platform equivalent stop
-signal, the process MUST shut down in order: stop claiming new work; if a job is
-running, stop the current step process tree, report cancellation or failure to
-Forgejo when the protocol still allows, then exit. Ctrl-C in an interactive
-terminal MUST trigger that path (SIGINT).
+signal, the process MUST: stop claiming new work; if a job is running, stop the
+current step process tree, report cancellation or failure to Forgejo when the
+protocol still allows; then exit. Interactive Ctrl-C MUST use SIGINT on that
+path. Stop MUST NOT depend on a separate local stop command or RPC.
 
-**Stop via signal.** Stop is signal-based or termination of the foreground
-process. The product MUST NOT define a separate local RPC stop service as the
-primary stop mechanism.
-
-**Supervisors run the binary.** OS units or container entrypoints MUST exec
+**Process parents.** OS units or container entrypoints MUST exec
 `forgejo-runner-agent` in the chosen mode as the main process (oneshot for
 one-job; long-running unit for continuous). Restart policies MUST NOT restart
 one-job in a loop that repeatedly claims jobs without an explicit re-invoke.
-Restart-on-failure fits continuous.
+continuous MAY use restart-on-failure.
 
 ## Consequences
 
