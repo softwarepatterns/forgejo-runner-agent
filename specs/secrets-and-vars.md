@@ -61,10 +61,10 @@ process exits.
 restricted pull-request jobs), the agent MUST run with those empty maps and MUST
 NOT fill secrets from local data.
 
-**Expression and env use.** The agent MUST make task secrets and variables
-available to expression evaluation and to run-step setup per Forgejo Actions
-rules for those contexts. It MUST NOT inject the entire secrets map into every
-step environment when the workflow did not require those values.
+**Expression and env use.** The agent MUST expose task secrets and variables on
+the expression **context tree** and MUST allow them into env only through
+evaluated job/step `env` expressions and agent token pins—not by bulk-injecting
+the entire secrets map into every step environment.
 
 **Auto-mask all secret values.** WHILE logging for a job (foreground
 stdout/stderr and runner-protocol job logs), the agent MUST mask every value in

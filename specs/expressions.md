@@ -2,55 +2,101 @@
 
 ## What
 
-How `forgejo-runner-agent` evaluates Forgejo Actions `${{ }}` expressions when
-preparing **run step** fields and related job values on the trusted host.
+How `forgejo-runner-agent` evaluates Forgejo Actions `${{ }}` expressions: a
+small grammar over a **context tree**, with functions supplied by a **function
+registry**.
 
 ## Why
 
-Workflow authors use Forgejo Actions expression syntax. The agent must evaluate
-those expressions before starting each shell so run steps receive concrete
-commands and environment values.
+Workflow authors use Actions expression syntax in `if:`, `run:`, `env:`, and
+related fields. The evaluator must stay small so new functions and contexts are
+registry and tree updates, not new languages.
 
 ## Where
 
-Every expression-bearing field the agent honors on jobs it executes (run steps
-and job-level values those steps need for execution).
+Every expression-bearing field the agent evaluates when preparing job env, step
+env, `if:`, `run:`, `shell`, `working-directory`, action inputs, and similar
+fields before a step runs.
 
 ## Mental Model
 
-- **Expression** — a `${{ ... }}` form (or implicit expression in `if:`)
-  evaluated by the agent before or during step setup.
-- **Context** — named objects available inside expressions (`env`, `secrets`,
-  `vars`, `forgejo` / `github`, `steps`, `needs`, `inputs`, `runner`, `matrix`
-  when present on the task).
-- **Interpolation** — replacing expressions in a string field with evaluated
-  results before the shell starts.
+- **Expression** — text inside `${{ }}`, or a bare expression in `if:`.
+- **Interpolation** — replacing each `${{ ... }}` in a string with its evaluated
+  value.
+- **Context tree** — nested maps, lists, and scalars (string, bool, number,
+  null). Path access uses `.` (and indexing where lists exist). Roots include at
+  least `env`, `secrets`, `vars`, `steps`, `needs`, `matrix`, `inputs`,
+  `forgejo` (with `github` as the same data or an alias), and `runner`.
+- **Function registry** — map from function name to implementation. The parser
+  only sees `name(args)`; it does not hard-code each function’s grammar.
+- **Value** — result of evaluation (string, bool, number, null, or structured
+  data the functions accept).
+
+Evaluator responsibilities only:
+
+1. Parse the small expression grammar (literals, paths, calls, `!`, `&&`, `||`,
+   `==`, `!=`, parentheses).
+2. Resolve paths by walking the context tree.
+3. Dispatch calls through the function registry.
+4. Interpolate templates by evaluating embedded `${{ }}` segments.
 
 ## Requirements
 
-**Interpolate run step fields.** BEFORE starting a run step’s shell, the agent
-MUST evaluate expressions in that step’s `run`, `shell`, `working-directory`,
-`env`, and `if` (and `continue-on-error` / `timeout-minutes` when set as
-expressions) using the contexts available for that step.
+**Grammar + registry + tree.** The expression system MUST be implemented as:
+(1) one expression grammar, (2) path walk on a context tree, (3) a function
+registry. New functions MUST be added by registering implementations. New
+context roots MUST be added by placing nodes on the tree. The parser MUST NOT
+grow a special-case branch per function or per context name beyond generic path
+and call forms.
 
-**Contexts from the task.** The agent MUST supply expression contexts from the
-assigned task and prior steps of this job (including `secrets` and `needs`
-outputs from the task payload, and `steps` outputs accumulated so far). It MUST
-NOT invent secrets absent from the task.
+**Context tree from the job.** BEFORE evaluating expressions for a step, the
+agent MUST build a context tree from the task and job state (secrets, vars,
+env scopes materialized so far, step outputs, needs/matrix/inputs when present
+on the task, forgejo/github fields including token and workspace, runner os and
+arch). The agent MUST NOT invent secret values absent from the task.
 
-**Failure on bad expressions.** WHEN evaluation fails for a required field, the
-step or job MUST fail; the agent MUST NOT skip interpolation and pass raw
-`${{ }}` text to the shell.
+**Missing paths.** WHEN a context path is missing, evaluation MUST yield an
+empty string (Actions-compatible), not a hard error—unless the expression is
+otherwise invalid.
 
-**No separate expression language.** The agent implements Forgejo Actions
-expression behavior required for run steps. Workflow files MUST NOT use a
-product-specific substitute expression syntax.
+**Unsupported functions.** WHEN an expression calls a function not in the
+registry, evaluation MUST fail with a clear error. The agent MUST NOT leave raw
+`${{ }}` text in scripts or env values.
+
+**Failure on invalid expressions.** WHEN evaluation fails for a required field,
+the step or job MUST fail.
+
+**Interpolation sites.** The agent MUST interpolate expressions in at least:
+job `env` values, step `if`, `run`, `shell`, `working-directory`, step `env`
+values, and action `with` inputs when action steps run.
+
+**Function registry (MUST).** The registry MUST include at least:
+
+| Name | Role |
+|---|---|
+| `success` | true when the job has not failed |
+| `failure` | true when the job has failed (e.g. after continue-on-error) |
+| `always` | always true |
+| `cancelled` | true when the job was cancelled |
+| `contains` | substring or list membership |
+| `startsWith` | string prefix |
+| `endsWith` | string suffix |
+| `format` | `{0}`-style format string |
+| `join` | join list or string with separator |
+| `toJSON` | JSON serialization |
+| `fromJSON` | JSON parse |
+
+**Function registry (MAY).** `hashFiles` MAY be registered when the workspace
+can supply files; until registered it MUST fail as unsupported.
+
+**No product-specific syntax.** Workflow files MUST use Forgejo Actions
+expression forms only—no alternate expression language.
 
 ## Consequences
 
-Authors use standard Actions expressions on `run:` workflows. Unsupported
-expression constructs fail; the agent does not claim full parity with every
-Forgejo expression edge case beyond run-step execution needs.
+Authors write normal Actions expressions. Adding `contains` or `needs` is a
+registry entry or a context node, not a redesign. Incomplete registry entries
+fail closed.
 
 ## Alternatives
 

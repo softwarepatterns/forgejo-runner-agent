@@ -3,14 +3,14 @@
 ## What
 
 How `forgejo-runner-agent` is placed on a **trusted machine or VM**: versioned
-binary, minimal install configuration, registration bind, and how the OS or
-cloud starts the **foreground** process (one-job or continuous).
+binary, minimal install configuration, registration bind, host tool
+expectations, and how the process parent starts the foreground agent.
 
 ## Why
 
 Operators install on machines they trust. The agent must be a versioned binary
 on that host, started as a normal main process, without registration secrets in
-the release.
+the release. Actions and shells depend on ordinary host tools.
 
 ## Where
 
@@ -20,15 +20,17 @@ macOS laptops or VMs where this product’s packages or images are used.
 ## Mental Model
 
 - **Release artifact** — versioned `forgejo-runner-agent` binary (and package
-  wrappers: container image, Homebrew, MSI/Scoop) without registration secrets.
+  wrappers) without registration secrets.
 - **Install** — one placement on one machine or VM (data directory, config,
-  labels, credentials).
-- **Install configuration** — minimal local settings: Forgejo server base URL,
-  label list, data paths; registration credential via auth bind. Runner
-  registration and inspection on the server use the **Forgejo API** or UI.
+  labels, credentials, action cache under data_dir).
+- **Install configuration** — minimal local settings: server URL, data_dir,
+  labels, optional store, optional `default_actions_url`, optional version,
+  mode-related flags. Runner registration and inspection on the server use the
+  Forgejo API or UI.
 - **Process parent** — cloud-init, container entrypoint, interactive shell, or
-  OS unit that **execs** the agent in one-job or continuous mode as the main
-  process.
+  OS unit that execs the agent as the main process.
+- **Host tools** — programs on PATH the agent invokes: shell interpreters, and
+  when actions need them **git**, **node**, **docker**.
 
 ## Requirements
 
@@ -41,7 +43,7 @@ target as a trusted host. The product MUST NOT claim multi-tenant job isolation
 on a shared host.
 
 **Minimal local config.** Local configuration MUST stay minimal (server URL,
-labels, paths, store choice, mode-related flags such as wait). Runner
+labels, paths, store, default_actions_url, wait-related options). Runner
 registration, listing, and job inspection against Forgejo MUST use Forgejo’s
 HTTP APIs or UI.
 
@@ -62,13 +64,20 @@ chosen mode as the foreground main process.
   that session remains reachable.
 
 **macOS job PATH.** WHEN started by launchd, the process MUST establish a usable
-default PATH for run steps (or install `env` that does).
+default PATH for steps (or install `env` / config that does).
+
+**Host tools.** Documentation MUST state that remote actions need **git**,
+JavaScript actions need **node**, and Docker actions need a working **Docker
+context**. The agent does not bundle those tools or start dockerd.
+
+**Action cache path.** Action checkouts MUST live under the install `data_dir`
+(not only ephemeral temp). Temp directories MAY be used for download scratch.
 
 ## Consequences
 
 Ephemeral VMs: boot, one-job (often with wait), exit, teardown. Long-running
-hosts: continuous under a unit; stop sends SIGTERM. Each VM or laptop is one
-trust domain. Separate trust domains require separate VMs or installs.
+hosts: continuous under a unit. Images that run common `uses:` actions preinstall
+git/node and optionally expose Docker. Each VM or laptop is one trust domain.
 
 ## Alternatives
 
