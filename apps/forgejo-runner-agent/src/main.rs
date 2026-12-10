@@ -5,7 +5,7 @@
 //! Parse the operator's command line for `forgejo-runner-agent` and dispatch to
 //! the selected mode. This file owns the clap surface and the process exit
 //! status. It declares and claims work over the runner protocol, and — for
-//! `one-job` — runs the claimed job's `run:` steps.
+//! `one-job` — runs the claimed job's steps.
 //!
 //! # Design
 //!
@@ -16,8 +16,8 @@
 //! registration credential store and are implemented. `one-job` loads the
 //! config and stored credential, declares the runner labels and version, and
 //! fetches exactly one task (capacity one, `tasksVersion` 0); with a task it
-//! hands off to the `job` module to run the job's `run:` steps and report
-//! results. `--wait` polls every two seconds until a task is assigned, a
+//! hands off to the `job` module to run the job's steps (`run:` and `uses:`) and
+//! report results. `--wait` polls every two seconds until a task is assigned, a
 //! `--wait-timeout` fires, or a shutdown signal arrives. `continuous` declares
 //! once, then polls and runs jobs (capacity one) in a loop until a shutdown
 //! signal arrives; a signal arriving mid-job stops the current step, reports
@@ -55,7 +55,7 @@
 //!   With no task (and `--wait` not set) it MUST print
 //!   `forgejo-runner-agent: no task` to stderr and exit 2; with a task it MUST
 //!   print `forgejo-runner-agent: task id=<id>` to stderr and run the job's
-//!   `run:` steps, exiting 0 on success and 1 on a failed job. A SIGINT/SIGTERM
+//!   steps (`run:` and `uses:`), exiting 0 on success and 1 on a failed job. A SIGINT/SIGTERM
 //!   received while the job runs MUST stop the current step, report `Cancelled`,
 //!   and exit 1 with `cancelled` on stderr. With `--wait` set it MUST poll every
 //!   two seconds until a task is assigned, a `--wait-timeout` fires (exit 2, `no
@@ -79,6 +79,7 @@
 //! cargo run -p forgejo-runner-agent -- -c config.toml one-job
 //! ```
 
+mod action;
 mod config;
 mod credential;
 mod env_scopes;
@@ -87,6 +88,7 @@ mod job;
 mod mask;
 mod protocol;
 mod shell;
+mod step;
 mod step_state;
 mod store;
 
@@ -280,7 +282,7 @@ fn install_shutdown_handler() {
 }
 
 /// Run `one-job`: declare labels and version, fetch one task (polling with
-/// `--wait`, optionally bounded by `--wait-timeout`), run its `run:` steps, and
+/// `--wait`, optionally bounded by `--wait-timeout`), run its steps, and
 /// report the outcome.
 fn run_one_job(
     config_path: Option<&Path>,
@@ -354,8 +356,14 @@ fn run_one_job(
         None => Err(CmdError::usage("no task")),
         Some(task) => {
             eprintln!("forgejo-runner-agent: task id={}", task.id);
-            job::run_job(&task, config.data_dir(), &client, &SHUTDOWN)
-                .map_err(|err| CmdError::failure(err.to_string()))
+            job::run_job(
+                &task,
+                config.data_dir(),
+                config.default_actions_url(),
+                &client,
+                &SHUTDOWN,
+            )
+            .map_err(|err| CmdError::failure(err.to_string()))
         }
     }
 }
@@ -447,7 +455,13 @@ fn run_continuous(config_path: Option<&Path>) -> Result<(), CmdError> {
                 // Capacity one: no fetch happens while a job runs. A job error
                 // is logged and the loop continues; a mid-job shutdown signal
                 // stops the step and reports Cancelled, then exits the loop 0.
-                if let Err(err) = job::run_job(&task, config.data_dir(), &client, &SHUTDOWN) {
+                if let Err(err) = job::run_job(
+                    &task,
+                    config.data_dir(),
+                    config.default_actions_url(),
+                    &client,
+                    &SHUTDOWN,
+                ) {
                     if matches!(err, JobError::Cancelled) {
                         break;
                     }

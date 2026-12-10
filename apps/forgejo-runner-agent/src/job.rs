@@ -1,13 +1,14 @@
-//! Job execution: parse a task's workflow, run its `run:` steps, report logs.
+//! Job execution: parse a task's workflow, run its steps, report logs.
 //!
 //! # Purpose
 //!
 //! This module owns turning an assigned runner-protocol `Task` into one job
-//! execution on the host: parse the per-job workflow, build the workspace,
-//! run every `run:` step in order through its own shell, stream masked logs to
-//! Forgejo and local stdout, and report the terminal result. It is the only
-//! place that reads `workflowPayload`, constructs the workspace, and drives the
-//! `UpdateLog` / `UpdateTask` reporting calls.
+//! execution on the host: parse the per-job workflow, build the workspace, run
+//! every step — `run:` through its own shell and `uses:` through the action
+//! pipeline — in order, stream masked logs to Forgejo and local stdout, and
+//! report the terminal result. It is the only place that reads
+//! `workflowPayload`, constructs the workspace, and drives the `UpdateLog` /
+//! `UpdateTask` reporting calls.
 //!
 //! # Design
 //!
@@ -15,29 +16,41 @@
 //! `context` (or `secrets`), builds a `Masker`, and runs the job through a
 //! `LogStream` that masks and streams every line. Execution parses the payload
 //! into exactly one job (more than one is an error), creates the workspace at
-//! `<data_dir>/workspaces/task-<id>/`, and, per step, rejects `uses:` action
-//! steps, resolves the shell, writes the script under `.agent-scripts/`, and
-//! spawns the interpreter with stdout and stderr merged into one masked log
-//! stream. A nonzero step exit fails the job unless the step sets
+//! `<data_dir>/workspaces/task-<id>/`, and runs steps through one recursive
+//! step runner:
+//!
+//! - **`run:` step** — resolve the shell, write the script under
+//!   `.agent-scripts/`, and spawn the interpreter with stdout and stderr merged
+//!   into one masked log stream.
+//! - **`uses:` step** — resolve, fetch, read `action.yml`, and dispatch by
+//!   `runs.using` via the `action` module. Composite actions expand to nested
+//!   steps run by this same runner at `depth + 1` (bounded); node/docker
+//!   actions execute as a step process.
+//!
+//! A nonzero step exit (or a failed action) fails the job unless the step sets
 //! `continue-on-error`. The workspace is removed best-effort on completion.
 //!
 //! # Scoped simplifications (this slice)
 //!
 //! - **Expressions support a fixed subset.** `if:` and `${{ }}` in `run`,
-//!   `shell`, `working-directory`, and `env` are evaluated by the `expr`
-//!   module (a context tree plus a function registry: paths, `==`/`!=`,
-//!   `&&`/`||`/`!`, status functions, and the registered pure functions);
-//!   unsupported constructs fail the step. `continue-on-error` as an
-//!   expression is not yet evaluated.
+//!   `shell`, `working-directory`, `env`, and action `with:` inputs are
+//!   evaluated by the `expr` module; unsupported constructs fail the step.
+//!   `continue-on-error` as an expression is not yet evaluated.
 //! - **`workflowPayload` is accepted in both server forms.** The YAML string is
 //!   used directly when it contains `jobs:`; otherwise it is treated as
 //!   base64 (base64 cannot contain `:`), decoded, and then parsed. A JSON
 //!   object payload is an error.
 //! - **Env is one scope stack, not ad-hoc maps.** The whole job shares an
-//!   [`EnvScopes`] stack: process baseline, job `env`, step `env`, file env,
-//!   and agent pins, flattened once per step. `FORGEJO_ENV`, `FORGEJO_OUTPUT`,
-//!   and `FORGEJO_PATH` (plus `GITHUB_*` aliases) are read after each step and
-//!   pushed into later steps' scopes.
+//!   [`EnvScopes`] stack: process baseline, job `env`, composite-action inputs,
+//!   step `env`, file env, and agent pins, flattened once per step.
+//!   `FORGEJO_ENV`, `FORGEJO_OUTPUT`, and `FORGEJO_PATH` (plus `GITHUB_*`
+//!   aliases) are read after each step and pushed into later steps' scopes.
+//! - **Composite actions are a depth-bounded recursion**, not a separate
+//!   engine. Nested steps share the job's scope stack (with the composite
+//!   `INPUT_*` layer pushed for their run) and get their own state files.
+//!   The composite step's own `env:` / `working-directory` do not propagate to
+//!   nested steps, and its `inputs` context is empty (inputs reach nested steps
+//!   as `INPUT_*` env only) in this slice.
 //! - **Secrets/vars are not injected wholesale.** `FORGEJO_WORKSPACE`, the job
 //!   token, and the step state files are set on each step; secrets and vars
 //!   are available only to expressions (and secrets only for masking), never
@@ -52,17 +65,19 @@
 //! # Requirements
 //!
 //! - `workflowPayload` MUST parse to exactly one job or the job fails.
-//! - A step with `uses:` MUST fail the job; `uses:` action steps are
-//!   unsupported.
-//! - Every `run:` step MUST run in workflow order; on failure without
+//! - A step with both `run:` and `uses:` MUST fail the job; a step with neither
+//!   MUST be skipped.
+//! - Every step MUST run in workflow order; on failure without
 //!   `continue-on-error`, later steps MUST NOT run.
 //! - A step `if:` that evaluates false MUST skip the step; a bad expression
 //!   MUST fail the step, never pass raw `${{ }}` to the shell.
-//! - `run`, `shell`, `working-directory`, and step `env` values MUST be
-//!   interpolated before the shell starts.
+//! - `run`, `shell`, `working-directory`, step `env`, and action `with:` values
+//!   MUST be interpolated before use.
 //! - After each step (success or `continue-on-error`), `FORGEJO_ENV` /
 //!   `FORGEJO_OUTPUT` / `FORGEJO_PATH` MUST be applied to later steps; a hard
 //!   failure MUST NOT apply them.
+//! - Composite action nesting MUST be bounded by `action::MAX_COMPOSITE_DEPTH`;
+//!   exceeding it MUST fail the step.
 //! - The job token, when present, MUST be exposed as `FORGEJO_TOKEN` and
 //!   `GITHUB_TOKEN` and MUST be masked in every log.
 //! - Every log line MUST be masked before local stdout or `UpdateLog`.
@@ -80,7 +95,7 @@
 //! let data_dir = Path::new("/var/lib/forgejo-runner-agent");
 //! let shutdown = AtomicBool::new(false);
 //! // run_job sends UpdateLog/UpdateTask and returns Ok on success.
-//! let _ = run_job(task, data_dir, client, &shutdown);
+//! let _ = run_job(task, data_dir, "https://data.forgejo.org", client, &shutdown);
 //! # }
 //! ```
 
@@ -95,11 +110,13 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde::Deserialize;
 
+use crate::action::{self, ActionContext, ActionError, ActionOutcome};
 use crate::env_scopes::EnvScopes;
 use crate::expr::{self, EvalCtx, FunctionRegistry, JobStatus, Value};
 use crate::mask::Masker;
 use crate::protocol::{ProtocolClient, ResultKind, Task};
 use crate::shell::{self, Shell, ShellError, StepProcess};
+use crate::step::Step;
 use crate::step_state;
 
 /// The workflow fragment for one job: a `jobs:` map the server has already
@@ -118,53 +135,15 @@ struct Job {
     env: Option<HashMap<String, String>>,
 }
 
-/// One workflow step. Only the fields this slice honors are declared; unknown
-/// fields are ignored so the server can add fields without breaking the agent.
-#[derive(Debug, Deserialize)]
-struct Step {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    run: Option<String>,
-    #[serde(default)]
-    uses: Option<String>,
-    #[serde(default, rename = "continue-on-error")]
-    continue_on_error: Option<bool>,
-    #[serde(default)]
-    shell: Option<String>,
-    #[serde(default, rename = "working-directory")]
-    working_directory: Option<String>,
-    #[serde(default, rename = "if")]
-    if_: Option<String>,
-    #[serde(default)]
-    env: Option<HashMap<String, String>>,
-}
-
-impl Step {
-    /// Whether this step declares an action (`uses:`), which is unsupported.
-    fn is_action(&self) -> bool {
-        self.uses
-            .as_deref()
-            .is_some_and(|uses| !uses.trim().is_empty())
-    }
-
-    /// A human label for this step: its name, or a positional fallback.
-    fn label(&self, number: usize) -> String {
-        self.name
-            .clone()
-            .unwrap_or_else(|| format!("step {number}"))
-    }
-}
-
 /// Errors produced while running a job.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
     #[error("workflow: {0}")]
     Workflow(String),
-    #[error("action step is not supported: {0}")]
-    ActionStep(String),
+    #[error("{step}: invalid step: {message}")]
+    StepInvalid { step: String, message: String },
+    #[error("{step}: action error: {message}")]
+    Action { step: String, message: String },
     #[error("{step}: expression error: {message}")]
     Expression { step: String, message: String },
     #[error("{step} failed: {message}")]
@@ -179,17 +158,36 @@ pub enum JobError {
     Cancelled,
 }
 
+/// Immutable context shared by every step in one job execution.
+struct JobContext<'a> {
+    task: &'a Task,
+    token: Option<&'a str>,
+    workspace: &'a Path,
+    data_dir: &'a Path,
+    default_actions_url: &'a str,
+    registry: &'a FunctionRegistry,
+}
+
+/// Mutable state threaded through the recursive step runner.
+struct ExecState {
+    scopes: EnvScopes,
+    steps_outputs: HashMap<String, HashMap<String, String>>,
+    job_has_failed: bool,
+    step_counter: usize,
+}
+
 /// Run one job to completion and report its result.
 ///
 /// Returns `Ok(())` when every step succeeded (or continued on error) and the
-/// terminal result was reported. Returns `Err` on any step failure, an action
-/// step, a malformed workflow, or a reporting failure. When `shutdown` is set
+/// terminal result was reported. Returns `Err` on any step failure, a malformed
+/// workflow, an action error, or a reporting failure. When `shutdown` is set
 /// while a step runs, the step tree is stopped and the job reports `Cancelled`
 /// (best-effort) before returning `Err(JobError::Cancelled)`. The terminal
 /// `UpdateTask` is always attempted before returning.
 pub fn run_job(
     task: &Task,
     data_dir: &Path,
+    default_actions_url: &str,
     client: &ProtocolClient,
     shutdown: &AtomicBool,
 ) -> Result<(), JobError> {
@@ -197,7 +195,14 @@ pub fn run_job(
     let masker = Masker::new(&task.secrets, token.as_deref());
     let mut stream = LogStream::new(client, masker, task.id);
 
-    let job_result = execute_job(task, data_dir, token.as_deref(), shutdown, &mut stream);
+    let job_result = execute_job(
+        task,
+        data_dir,
+        default_actions_url,
+        token.as_deref(),
+        shutdown,
+        &mut stream,
+    );
     stream.finish();
 
     let result = match &job_result {
@@ -222,6 +227,7 @@ pub fn run_job(
 fn execute_job(
     task: &Task,
     data_dir: &Path,
+    default_actions_url: &str,
     token: Option<&str>,
     shutdown: &AtomicBool,
     stream: &mut LogStream<'_>,
@@ -240,8 +246,12 @@ fn execute_job(
     // One env scope stack for the whole job: the process baseline, job env, and
     // file env persist across steps; step env and agent pins are (re)built per
     // step. `begin_step` drops only the per-step layers.
-    let mut scopes = EnvScopes::with_process_baseline();
-    let mut steps_outputs: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut state = ExecState {
+        scopes: EnvScopes::with_process_baseline(),
+        steps_outputs: HashMap::new(),
+        job_has_failed: false,
+        step_counter: 0,
+    };
     // The function registry is constant for the whole job; only the context
     // tree (env and step outputs) changes per step.
     let registry = FunctionRegistry::builtin();
@@ -250,8 +260,8 @@ fn execute_job(
     // and no step outputs.
     if let Some(job_env) = &job.env {
         let mut resolved = HashMap::new();
-        let base = scopes.env_for_expr();
-        let root = expr_root(task, &base, &steps_outputs, token, &workspace);
+        let base = state.scopes.env_for_expr();
+        let root = expr_root(task, &base, &state.steps_outputs, token, &workspace);
         let ctx = EvalCtx {
             root: &root,
             registry: &registry,
@@ -263,93 +273,142 @@ fn execute_job(
         for (key, value) in job_env {
             resolved.insert(key.clone(), interpolate_field(value, &ctx, "job env")?);
         }
-        scopes.push_job_env(resolved);
+        state.scopes.push_job_env(resolved);
     }
 
-    let mut job_has_failed = false;
+    let ctx = JobContext {
+        task,
+        token,
+        workspace: &workspace,
+        data_dir,
+        default_actions_url,
+        registry: &registry,
+    };
 
-    for (index, step) in job.steps.iter().enumerate() {
-        let number = index + 1;
-        let label = step.label(number);
+    run_steps(&job.steps, &ctx, &mut state, 0, stream, shutdown)
+}
 
-        if step.is_action() {
-            return Err(JobError::ActionStep(label));
+/// Run `steps` in order through the recursive step runner.
+fn run_steps(
+    steps: &[Step],
+    ctx: &JobContext<'_>,
+    state: &mut ExecState,
+    depth: usize,
+    stream: &mut LogStream<'_>,
+    shutdown: &AtomicBool,
+) -> Result<(), JobError> {
+    for step in steps {
+        run_step(step, ctx, state, depth, stream, shutdown)?;
+    }
+    Ok(())
+}
+
+/// Run one step: classify it, prepare its env and `if:`, then dispatch to the
+/// shell path or the action path.
+fn run_step(
+    step: &Step,
+    ctx: &JobContext<'_>,
+    state: &mut ExecState,
+    depth: usize,
+    stream: &mut LogStream<'_>,
+    shutdown: &AtomicBool,
+) -> Result<(), JobError> {
+    let number = state.step_counter;
+    state.step_counter += 1;
+    let label = step.label(number);
+
+    let run = step.run();
+    let uses = step.uses();
+    match (run, uses) {
+        (Some(_), Some(_)) => {
+            return Err(JobError::StepInvalid {
+                step: label,
+                message: "step declares both run and uses".to_string(),
+            });
         }
-        let Some(run) = step.run.as_deref() else {
-            continue;
-        };
-        if run.trim().is_empty() {
-            continue;
+        (None, None) => return Ok(()),
+        _ => {}
+    }
+
+    // Start a fresh step scope: drop the previous step's env and pins.
+    state.scopes.begin_step();
+
+    // Per-step state file paths, exposed as FORGEJO_* / GITHUB_* pins.
+    let (env_file, output_file, path_file) = step_files(ctx.workspace, number);
+    state.scopes.push_agent_pins(pins_env(
+        ctx.workspace,
+        ctx.token,
+        &env_file,
+        &output_file,
+        &path_file,
+    ));
+
+    // Resolve the step's own env values (they may reference the base env,
+    // secrets, vars, prior step outputs, and earlier step-env keys), then push
+    // them as one step layer below the agent pins.
+    if let Some(step_env_map) = &step.env {
+        let mut resolved = HashMap::new();
+        let mut ctx_env = state.scopes.env_for_expr();
+        for (key, value) in step_env_map {
+            let root = expr_root(ctx.task, &ctx_env, &state.steps_outputs, ctx.token, ctx.workspace);
+            let expr_ctx = EvalCtx {
+                root: &root,
+                registry: ctx.registry,
+                status: JobStatus {
+                    failed: state.job_has_failed,
+                    cancelled: false,
+                },
+            };
+            let resolved_value = interpolate_field(value, &expr_ctx, &label)?;
+            resolved.insert(key.clone(), resolved_value.clone());
+            ctx_env.insert(key.clone(), resolved_value);
         }
+        state.scopes.push_step_env(resolved);
+    }
 
-        // Start a fresh step scope: drop the previous step's env and pins.
-        scopes.begin_step();
+    // Materialize once: this map feeds `if:`/`run`/`shell`/`working-directory`
+    // interpolation, action `with:` interpolation, and the spawned step env.
+    let env = state.scopes.materialize();
+    let root = expr_root(ctx.task, &env, &state.steps_outputs, ctx.token, ctx.workspace);
+    let expr_ctx = EvalCtx {
+        root: &root,
+        registry: ctx.registry,
+        status: JobStatus {
+            failed: state.job_has_failed,
+            cancelled: false,
+        },
+    };
 
-        // Per-step state file paths, exposed as FORGEJO_* / GITHUB_* pins.
-        let (env_file, output_file, path_file) = step_files(&workspace, number);
-        scopes.push_agent_pins(pins_env(
-            &workspace,
-            token,
-            &env_file,
-            &output_file,
-            &path_file,
-        ));
-
-        // Resolve the step's own env values (they may reference the base env,
-        // secrets, vars, prior step outputs, and earlier step-env keys), then
-        // push them as one step layer below the agent pins.
-        if let Some(step_env_map) = &step.env {
-            let mut resolved = HashMap::new();
-            let mut ctx_env = scopes.env_for_expr();
-            for (key, value) in step_env_map {
-                let root = expr_root(task, &ctx_env, &steps_outputs, token, &workspace);
-                let ctx = EvalCtx {
-                    root: &root,
-                    registry: &registry,
-                    status: JobStatus {
-                        failed: job_has_failed,
-                        cancelled: false,
-                    },
-                };
-                let resolved_value = interpolate_field(value, &ctx, &label)?;
-                resolved.insert(key.clone(), resolved_value.clone());
-                ctx_env.insert(key.clone(), resolved_value);
-            }
-            scopes.push_step_env(resolved);
+    if let Some(condition) = step.if_.as_deref() {
+        if !eval_if(condition, &expr_ctx, &label)? {
+            stream.emit(&format!("Skipping step {label}"));
+            return Ok(());
         }
+    }
 
-        // Materialize once: this map feeds `if`/`run`/`shell`/`working-directory`
-        // interpolation and the spawned step env.
-        let env = scopes.materialize();
-        let root = expr_root(task, &env, &steps_outputs, token, &workspace);
-        let ctx = EvalCtx {
-            root: &root,
-            registry: &registry,
-            status: JobStatus {
-                failed: job_has_failed,
-                cancelled: false,
-            },
-        };
-
-        if let Some(condition) = step.if_.as_deref() {
-            if !eval_if(condition, &ctx, &label)? {
-                stream.emit(&format!("Skipping step {label}"));
-                continue;
-            }
+    // Interpolate `with:` inputs for action steps (before the action runs).
+    let mut with = HashMap::new();
+    if uses.is_some() {
+        for (key, value) in &step.with {
+            let raw = crate::step::scalar_string(value);
+            with.insert(key.clone(), interpolate_field(&raw, &expr_ctx, &label)?);
         }
+    }
 
-        let run = interpolate_field(run, &ctx, &label)?;
+    if let Some(run_text) = run {
+        // --- run: shell step -------------------------------------------------
+        let run_interp = interpolate_field(run_text, &expr_ctx, &label)?;
         let shell_alias = match step.shell.as_deref() {
-            Some(alias) => Some(interpolate_field(alias, &ctx, &label)?),
+            Some(alias) => Some(interpolate_field(alias, &expr_ctx, &label)?),
             None => None,
         };
         let shell = Shell::from_alias(shell_alias.as_deref())?;
         let cwd = match &step.working_directory {
             Some(dir) => {
-                let dir = interpolate_field(dir, &ctx, &label)?;
-                workspace.join(dir)
+                let dir = interpolate_field(dir, &expr_ctx, &label)?;
+                ctx.workspace.join(dir)
             }
-            None => workspace.clone(),
+            None => ctx.workspace.to_path_buf(),
         };
 
         // Create the state files just before the shell runs.
@@ -358,7 +417,7 @@ fn execute_job(
         std::fs::write(&output_file, "")?;
         std::fs::write(&path_file, "")?;
 
-        let script = shell::write_script(&workspace, number, shell, &run)?;
+        let script = shell::write_script(ctx.workspace, number, shell, &run_interp)?;
         let child = shell::spawn(shell, &script, &cwd, &env)?;
 
         let status = stream_child(child, shutdown, stream)?;
@@ -368,10 +427,10 @@ fn execute_job(
                 &output_file,
                 &path_file,
                 step.id.as_deref(),
-                &mut scopes,
-                &mut steps_outputs,
+                &mut state.scopes,
+                &mut state.steps_outputs,
             );
-            continue;
+            return Ok(());
         }
 
         let code = match status.code() {
@@ -379,26 +438,111 @@ fn execute_job(
             None => "terminated by signal".to_string(),
         };
         if step.continue_on_error == Some(true) {
-            job_has_failed = true;
+            state.job_has_failed = true;
             apply_step_state(
                 &env_file,
                 &output_file,
                 &path_file,
                 step.id.as_deref(),
-                &mut scopes,
-                &mut steps_outputs,
+                &mut state.scopes,
+                &mut state.steps_outputs,
             );
             stream.emit(&format!(
                 "[warning] {label} failed with exit code {code}; continuing (continue-on-error)"
             ));
-            continue;
+            return Ok(());
         }
         return Err(JobError::StepFailed {
             step: label,
             message: format!("exit code {code}"),
         });
     }
-    Ok(())
+
+    // --- uses: action step ---------------------------------------------------
+    let uses_text = uses.expect("uses present");
+
+    // State files so node/docker actions can write FORGEJO_ENV/OUTPUT/PATH.
+    std::fs::create_dir_all(env_file.parent().expect("state dir"))?;
+    std::fs::write(&env_file, "")?;
+    std::fs::write(&output_file, "")?;
+    std::fs::write(&path_file, "")?;
+
+    let action_ctx = ActionContext {
+        with: &with,
+        env: &env,
+        workspace: ctx.workspace,
+        data_dir: ctx.data_dir,
+        default_actions_url: ctx.default_actions_url,
+    };
+    // The emit closure borrows `stream`; scope it so `stream` is usable again
+    // in the outcome handling below.
+    let outcome = {
+        let mut emit = |line: &str| stream.emit(line);
+        action::run_action(uses_text, &action_ctx, &mut emit, shutdown)
+            .map_err(|err| action_error(&label, err))?
+    };
+
+    match outcome {
+        ActionOutcome::CompositeSteps { steps, input_env } => {
+            if action::depth_exceeded(depth) {
+                return Err(JobError::Action {
+                    step: label,
+                    message: format!(
+                        "composite action nesting exceeds the maximum depth of {}",
+                        action::MAX_COMPOSITE_DEPTH
+                    ),
+                });
+            }
+            state.scopes.push_composite_inputs(input_env);
+            let result = run_steps(&steps, ctx, state, depth + 1, stream, shutdown);
+            state.scopes.pop_composite_inputs();
+            result
+        }
+        ActionOutcome::Executed { success } => {
+            if success {
+                apply_step_state(
+                    &env_file,
+                    &output_file,
+                    &path_file,
+                    step.id.as_deref(),
+                    &mut state.scopes,
+                    &mut state.steps_outputs,
+                );
+                Ok(())
+            } else if step.continue_on_error == Some(true) {
+                state.job_has_failed = true;
+                apply_step_state(
+                    &env_file,
+                    &output_file,
+                    &path_file,
+                    step.id.as_deref(),
+                    &mut state.scopes,
+                    &mut state.steps_outputs,
+                );
+                stream.emit(&format!(
+                    "[warning] {label} failed; continuing (continue-on-error)"
+                ));
+                Ok(())
+            } else {
+                Err(JobError::StepFailed {
+                    step: label,
+                    message: "action exited with a non-zero status".to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// Map an [`ActionError`] to a [`JobError`]; cancellation is preserved.
+fn action_error(step: &str, err: ActionError) -> JobError {
+    if matches!(err, ActionError::Cancelled) {
+        JobError::Cancelled
+    } else {
+        JobError::Action {
+            step: step.to_string(),
+            message: err.to_string(),
+        }
+    }
 }
 
 /// Build the agent-pins map for one step: `FORGEJO_WORKSPACE`, the job token,
@@ -793,8 +937,8 @@ mod tests {
         let job = single_job(&workflow).expect("one job");
         assert_eq!(job.steps.len(), 2);
         assert_eq!(job.steps[0].name.as_deref(), Some("first"));
-        assert_eq!(job.steps[0].run.as_deref(), Some("echo one"));
-        assert_eq!(job.steps[1].run.as_deref(), Some("echo two"));
+        assert_eq!(job.steps[0].run(), Some("echo one"));
+        assert_eq!(job.steps[1].run(), Some("echo two"));
     }
 
     #[test]
@@ -805,20 +949,18 @@ mod tests {
     }
 
     #[test]
-    fn detects_action_step() {
-        let workflow =
-            parse_workflow("jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n")
-                .expect("parse");
+    fn parses_uses_step_with_with_inputs() {
+        let workflow = parse_workflow(
+            "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n",
+        )
+        .expect("parse");
         let job = single_job(&workflow).expect("one job");
-        assert!(job.steps[0].is_action());
-    }
-
-    #[test]
-    fn run_step_is_not_an_action() {
-        let workflow =
-            parse_workflow("jobs:\n  build:\n    steps:\n      - run: echo hi\n").expect("parse");
-        let job = single_job(&workflow).expect("one job");
-        assert!(!job.steps[0].is_action());
+        assert_eq!(job.steps[0].uses(), Some("actions/checkout@v4"));
+        assert_eq!(job.steps[0].run(), None);
+        assert_eq!(
+            crate::step::scalar_string(&job.steps[0].with["fetch-depth"]),
+            "0"
+        );
     }
 
     #[test]
@@ -968,6 +1110,18 @@ mod tests {
         assert!(!should_abort(&flag));
         flag.store(true, Ordering::SeqCst);
         assert!(should_abort(&flag));
+    }
+
+    #[test]
+    fn action_error_preserves_cancellation() {
+        assert!(matches!(
+            action_error("s", ActionError::Cancelled),
+            JobError::Cancelled
+        ));
+        assert!(matches!(
+            action_error("s", ActionError::NodeMissing),
+            JobError::Action { .. }
+        ));
     }
 
     /// Spawn a long-running step, set the shutdown flag, and assert the stream

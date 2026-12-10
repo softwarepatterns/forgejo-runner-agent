@@ -15,19 +15,28 @@
 //! accumulating `path_prepend` list. `with_process_baseline` snapshots the host
 //! process environment as the lowest layer (Actions-like inherit). Layers are
 //! pushed as they are computed; `materialize` applies them in the spec's
-//! canonical scope order — `ProcessBaseline`, `JobEnv`, `StepEnv`, `FileEnv`,
-//! `AgentPins` — regardless of push order, so per-step layers can be dropped and
-//! re-added while the job-long `FileEnv` layer stays above them. File env
-//! accumulates into a single `FileEnv` layer (`push_file_env` merges into it).
-//! `begin_step` drops only `StepEnv` and `AgentPins`. Path prepends are applied
-//! to `PATH` at materialize, ahead of the baseline `PATH`.
+//! canonical scope order — `ProcessBaseline`, `JobEnv`, `CompositeInputs`,
+//! `StepEnv`, `FileEnv`, `AgentPins` — regardless of push order, so per-step
+//! layers can be dropped and re-added while the job-long `FileEnv` layer stays
+//! above them. File env accumulates into a single `FileEnv` layer
+//! (`push_file_env` merges into it). `begin_step` drops only `StepEnv` and
+//! `AgentPins`. Path prepends are applied to `PATH` at materialize, ahead of the
+//! baseline `PATH`.
+//!
+//! Composite actions add one more layer: `push_composite_inputs` puts the
+//! action's `INPUT_*` env above the job env and below the nested step env, so a
+//! nested step's own `env:` overrides an input but every nested step sees it.
+//! The layer survives `begin_step` (nested steps share it) and is removed with
+//! `pop_composite_inputs` when the composite action finishes.
 //!
 //! # Requirements
 //!
 //! - Layers MUST flatten low→high; a later layer MUST override an earlier key.
 //! - `begin_step` MUST clear only `StepEnv` + `AgentPins`; `ProcessBaseline`,
-//!   `JobEnv`, `FileEnv`, and path prepends MUST survive.
+//!   `JobEnv`, `CompositeInputs`, `FileEnv`, and path prepends MUST survive.
 //! - File env MUST accumulate into one `FileEnv` layer (merge on push).
+//! - `CompositeInputs` MUST sit between `JobEnv` and `StepEnv`, so nested step
+//!   env overrides it but it overrides the job env.
 //! - Path prepends MUST apply to `PATH` at materialize, most recent first,
 //!   preserving the existing `PATH`.
 //! - `materialize` MUST NOT read the host process environment; it flattens only
@@ -55,9 +64,10 @@ use std::path::PathBuf;
 /// The canonical scope order, lowest to highest. `materialize` flattens layers
 /// in this order so a higher scope always overrides a lower one, independent of
 /// push order.
-const SCOPE_ORDER: [ScopeKind; 5] = [
+const SCOPE_ORDER: [ScopeKind; 6] = [
     ScopeKind::ProcessBaseline,
     ScopeKind::JobEnv,
+    ScopeKind::CompositeInputs,
     ScopeKind::StepEnv,
     ScopeKind::FileEnv,
     ScopeKind::AgentPins,
@@ -73,6 +83,8 @@ pub enum ScopeKind {
     ProcessBaseline,
     /// Job-level `env`, evaluated before any step.
     JobEnv,
+    /// A composite action's `INPUT_*` env, visible to its nested steps.
+    CompositeInputs,
     /// The current step's `env`, evaluated after interpolation.
     StepEnv,
     /// Env accumulated from prior steps' `FORGEJO_ENV` files.
@@ -113,6 +125,27 @@ impl EnvScopes {
     /// Push a job-level `env` layer (evaluated before any step).
     pub fn push_job_env(&mut self, map: HashMap<String, String>) {
         self.layers.push((ScopeKind::JobEnv, map));
+    }
+
+    /// Push a composite action's `INPUT_*` env layer.
+    ///
+    /// The layer is stacked: a nested composite pushes another layer on top,
+    /// which overrides the outer one. It survives `begin_step` so every nested
+    /// step sees it, and is removed with [`Self::pop_composite_inputs`].
+    pub fn push_composite_inputs(&mut self, map: HashMap<String, String>) {
+        self.layers.push((ScopeKind::CompositeInputs, map));
+    }
+
+    /// Remove the most recently pushed `CompositeInputs` layer (the current
+    /// composite action's inputs), leaving any enclosing composite inputs.
+    pub fn pop_composite_inputs(&mut self) {
+        if let Some(pos) = self
+            .layers
+            .iter()
+            .rposition(|(kind, _)| *kind == ScopeKind::CompositeInputs)
+        {
+            self.layers.remove(pos);
+        }
     }
 
     /// Push the current step's `env` layer (evaluated after interpolation).
@@ -287,6 +320,36 @@ mod tests {
     fn no_layers_materialize_empty() {
         let scopes = EnvScopes::new();
         assert!(scopes.materialize().is_empty());
+    }
+
+    #[test]
+    fn composite_inputs_sit_between_job_and_step_env() {
+        let mut scopes = EnvScopes::new();
+        scopes.push_job_env(map(&[("INPUT_FOO", "job"), ("JOB", "1")]));
+        scopes.push_composite_inputs(map(&[("INPUT_FOO", "composite")]));
+        scopes.push_step_env(map(&[("INPUT_FOO", "step")]));
+
+        let env = scopes.materialize();
+        // Step env overrides composite input; composite input overrides job env.
+        assert_eq!(env.get("INPUT_FOO").map(String::as_str), Some("step"));
+        assert_eq!(env.get("JOB").map(String::as_str), Some("1"));
+
+        // The composite layer survives begin_step (nested steps share it).
+        scopes.begin_step();
+        let env = scopes.materialize();
+        assert_eq!(env.get("INPUT_FOO").map(String::as_str), Some("composite"));
+    }
+
+    #[test]
+    fn composite_inputs_pop_removes_innermost_only() {
+        let mut scopes = EnvScopes::new();
+        scopes.push_composite_inputs(map(&[("INPUT_A", "outer")]));
+        scopes.push_composite_inputs(map(&[("INPUT_A", "inner"), ("INPUT_B", "inner")]));
+
+        scopes.pop_composite_inputs();
+        let env = scopes.materialize();
+        assert_eq!(env.get("INPUT_A").map(String::as_str), Some("outer"));
+        assert_eq!(env.get("INPUT_B"), None);
     }
 
     #[test]

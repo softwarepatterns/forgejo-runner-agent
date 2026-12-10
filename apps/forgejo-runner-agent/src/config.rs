@@ -5,7 +5,8 @@
 //! This module owns reading and interpreting the operator's install
 //! configuration file: the Forgejo server base URL, the data directory for the
 //! `file` credential store, the credential store kind, the runner labels the
-//! agent declares, and the agent version it reports.
+//! agent declares, the base URL used to expand `owner/repo@ref` action
+//! references, and the agent version it reports.
 //!
 //! # Design
 //!
@@ -16,17 +17,24 @@
 //! `store` is optional and defaults to `file`. `labels` is optional at the
 //! schema level but required and non-empty for `one-job`; `version` is optional
 //! and defaults to the compiled-in crate version (`env!("CARGO_PKG_VERSION")`).
-//! The server URL is normalized by trimming trailing slashes before use. Store
+//! `default_actions_url` is optional and defaults to `https://data.forgejo.org`;
+//! it is the base URL `owner/repo@ref` action references expand against (the
+//! same role as Forgejo's `DEFAULT_ACTIONS_URL`). The server URL and the default
+//! actions URL are normalized by trimming trailing slashes before use. Store
 //! kind parsing is delegated to the store module so there is one canonical set
 //! of kind names.
 //!
 //! # Requirements
 //!
 //! - The schema MUST be `server`, `data_dir`, optional `store`, optional
-//!   `labels` (a list of strings), and optional `version`.
+//!   `labels` (a list of strings), optional `default_actions_url`, and optional
+//!   `version`.
 //! - `data_dir` MUST be a string path; `server` MUST be a string URL; `store`
 //!   MUST be `"file"` or `"keychain"` when present; `labels` MUST be a list of
-//!   strings when present; `version` MUST be a string when present.
+//!   strings when present; `default_actions_url` MUST be a string URL when
+//!   present; `version` MUST be a string when present.
+//! - `default_actions_url` MUST NOT be read from a secret env channel; it is an
+//!   install config value.
 //! - `one-job` MUST reject a config whose `labels` are missing or empty.
 //! - Loading a missing or unparsable file MUST produce an error the caller maps
 //!   to exit code 2 (usage).
@@ -38,6 +46,7 @@
 //! data_dir = "/path/to/data"
 //! store = "file"
 //! labels = ["windows", "amd64"]
+//! # default_actions_url = "https://data.forgejo.org"
 //! # version = "0.1.0"
 //! ```
 
@@ -46,6 +55,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::store::{normalize_server, StoreKind};
+
+/// The default base URL `owner/repo@ref` action references expand against when
+/// the install config omits `default_actions_url`. Same role as Forgejo's
+/// `DEFAULT_ACTIONS_URL`.
+pub const DEFAULT_ACTIONS_URL: &str = "https://data.forgejo.org";
 
 /// The parsed install configuration.
 #[derive(Debug, Deserialize)]
@@ -65,6 +79,11 @@ pub struct Config {
     /// Runner labels the agent declares. Required and non-empty for `one-job`.
     #[serde(default)]
     labels: Option<Vec<String>>,
+
+    /// Base URL `owner/repo@ref` action references expand against. Optional;
+    /// defaults to [`DEFAULT_ACTIONS_URL`].
+    #[serde(default)]
+    default_actions_url: Option<String>,
 
     /// Agent version reported in `Declare`. Defaults to the crate version.
     #[serde(default)]
@@ -132,6 +151,15 @@ impl Config {
             .unwrap_or(env!("CARGO_PKG_VERSION"))
     }
 
+    /// The base URL `owner/repo@ref` action references expand against, with
+    /// trailing slashes trimmed. Defaults to [`DEFAULT_ACTIONS_URL`].
+    pub fn default_actions_url(&self) -> &str {
+        match &self.default_actions_url {
+            Some(url) => url.trim_end_matches('/'),
+            None => DEFAULT_ACTIONS_URL,
+        }
+    }
+
     /// The data directory for the `file` credential store.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
@@ -148,4 +176,28 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_actions_url_defaults_to_forgejo_host() {
+        let config: Config = toml::from_str(r#"server = "https://f.example.com"
+data_dir = "/tmp/d""#)
+            .expect("parse");
+        assert_eq!(config.default_actions_url(), DEFAULT_ACTIONS_URL);
+    }
+
+    #[test]
+    fn default_actions_url_trims_trailing_slash() {
+        let config: Config = toml::from_str(
+            r#"server = "https://f.example.com"
+data_dir = "/tmp/d"
+default_actions_url = "https://data.example.org/""#,
+        )
+        .expect("parse");
+        assert_eq!(config.default_actions_url(), "https://data.example.org");
+    }
 }

@@ -376,9 +376,27 @@ pub fn spawn(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Result<StepProcess, ShellError> {
+    spawn_command(shell.program(), &shell.argv(script), cwd, env)
+}
+
+/// Spawn an arbitrary program (not a shell script) with the same process-tree
+/// boundary as [`spawn`].
+///
+/// Used by the action engine for `node` and `docker` invocations so action
+/// subprocesses get the same group/Job-Object teardown as `run:` steps. The
+/// rules match [`spawn`]: `cwd` is the working directory, `env` entries are set
+/// on the child (the parent environment is inherited for the rest), stdin is
+/// closed, stdout/stderr are piped for the caller to merge, and on Unix the
+/// child gets its own process group (best-effort).
+pub fn spawn_command(
+    program: &str,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) -> Result<StepProcess, ShellError> {
     let make_cmd = || {
-        let mut cmd = Command::new(shell.program());
-        cmd.args(shell.argv(script))
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -407,7 +425,7 @@ pub fn spawn(
 }
 
 /// Whether an executable named `name` is on `PATH`.
-fn on_path(name: &str) -> bool {
+pub fn on_path(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };

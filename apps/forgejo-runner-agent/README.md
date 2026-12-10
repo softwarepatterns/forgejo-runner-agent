@@ -9,9 +9,10 @@ specifications, or any other crate.
 ## Purpose
 
 `forgejo-runner-agent` is the CLI entry for the Forgejo Actions runner agent: a
-foreground program that declares labels, claims jobs, and runs `run:` steps on a
-trusted host. This application crate owns the command-line surface, the install
-configuration, the registration credential store, and the process exit status.
+foreground program that declares labels, claims jobs, and runs steps (`run:`
+shells and host-executed `uses:` actions) on a trusted host. This application
+crate owns the command-line surface, the install configuration, the registration
+credential store, and the process exit status.
 
 ## Design
 
@@ -23,36 +24,40 @@ subcommands: `one-job` (the default when no subcommand is given), `continuous`,
 - `bind`, `clear`, `status`, and `reveal-token` operate on the registration
   credential and are implemented. The credential is stored per server in the
   `file` store (`<data_dir>/credentials/<sha256-of-server-url>.json`, mode 0600
-  on Unix). The `keychain` store kind is recognized but not implemented;
-  selecting it exits 2 rather than silently falling back to `file`.
+  on Unix) or the OS `keychain` store. Selecting `keychain` when the OS store is
+  unavailable exits 2 rather than silently falling back to `file`.
 - `one-job` loads the config and stored credential, declares the runner labels
   and version, and fetches exactly one task (capacity one). With no task it
   prints `forgejo-runner-agent: no task` to stderr and exits 2; with a task it
   prints `forgejo-runner-agent: task id=<id>` to stderr and runs the job's
-  `run:` steps (each in its own shell), streaming masked logs to Forgejo and
+  steps (`run:` shells and `uses:` actions, each streamed through masked logs),
   reporting the result. `--wait` polls every two seconds until a task is
   assigned, a `--wait-timeout` fires (exit 2, `no task`), or a shutdown signal
   arrives; `--wait-timeout` accepts a bare number of seconds or a `s`/`m`/`h`
-  unit and is ignored without `--wait`. `uses:` action steps are not supported
-  and fail the job.
+  unit and is ignored without `--wait`. `uses:` actions resolve against
+  `default_actions_url` (default `https://data.forgejo.org`), fetch into
+  `data_dir/actions/`, and dispatch by `runs.using` (composite, node, docker
+  when Docker is available).
 - `continuous` declares the labels and version once, then polls and runs jobs
   (capacity one) in a loop until a shutdown signal arrives, exiting 0 on a clean
   shutdown. A job failure is logged to stderr and the loop continues. A shutdown
-  signal is honored between jobs: one arriving mid-job waits for the job to
-  finish and report before the loop exits.
+  signal mid-job kills the current step process tree, reports `Cancelled`, and
+  exits 0.
 
 Exit codes are 0 (success, or a clean shutdown in `continuous`), 1 (generic
-failure), and 2 (usage, missing or invalid config, `keychain` requested while
-unimplemented, no task available in `one-job`, or not authenticated). Only
-`reveal-token` writes the token to stdout, and then nothing else.
+failure, or one-job cancelled by signal), and 2 (usage, missing or invalid
+config, keychain unavailable, no task available in `one-job`, or not
+authenticated). Only `reveal-token` writes the token to stdout, and then nothing
+else.
 
 The configuration file is TOML:
 
 ```toml
 server = "https://forgejo.example.com"  # required for clear/status/reveal-token/one-job
-data_dir = "/path/to/data"              # directory for the file store
+data_dir = "/path/to/data"              # directory for the file store and action cache
 # store = "file"                        # optional; "file" (default) or "keychain"
 labels = ["windows", "amd64"]           # required (non-empty) for one-job
+# default_actions_url = "https://data.forgejo.org"  # base for owner/repo@ref actions
 # version = "0.1.0"                     # optional; agent version sent in Declare
 ```
 
@@ -85,7 +90,8 @@ labels = ["windows", "amd64"]           # required (non-empty) for one-job
 - `one-job` MUST declare the runner version and labels, then fetch one task.
   With no task it MUST print `forgejo-runner-agent: no task` to stderr and exit
   2; with a task it MUST print `forgejo-runner-agent: task id=<id>` to stderr
-  and run the job's `run:` steps, exiting 0 on success and 1 on a failed job.
+  and run the job's steps (`run:` and `uses:`), exiting 0 on success and 1 on a
+  failed job.
   `--wait` MUST poll until a task is assigned, a `--wait-timeout` fires (exit 2,
   `no task`), or a shutdown signal arrives. `--wait-timeout` MUST accept a bare
   number of seconds or a `s`/`m`/`h` unit; an invalid value MUST exit 2; without
